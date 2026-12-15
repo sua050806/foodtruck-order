@@ -1,0 +1,23 @@
+# 배포용 설정: nginx + api 두 컨테이너 (DB는 RDS를 쓴다)
+services:
+  # Flask API 서버
+  api:
+    # api 폴더의 Dockerfile로 이미지를 만든다
+    build: ./api
+    # .env 파일의 값(DB 주소, 비밀번호, 관리자 키)을 환경변수로 넣는다
+    env_file: .env
+    # 서버가 재부팅되거나 컨테이너가 죽으면 자동으로 다시 켠다
+    restart: unless-stopped
+
+  # 화면 제공 + /api 전달 nginx
+  nginx:
+    # nginx 폴더의 Dockerfile로 이미지를 만든다
+    build: ./nginx
+    # EC2의 80번 포트를 nginx의 80번 포트에 연결한다
+    ports:
+      - "80:80"
+    # api가 먼저 켜지게 한다
+    depends_on:
+      - api
+    # 서버가 재부팅되거나 컨테이너가 죽으면 자동으로 다시 켠다
+    restart: unless-stopped

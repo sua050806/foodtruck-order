@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <!-- 한글이 깨지지 않게 utf-8 사용 -->
+  <meta charset="utf-8">
+  <!-- 휴대폰 화면 폭에 맞춘다 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 탭 제목 -->
+  <title>결제</title>
+  <!-- 공통 스타일 -->
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- 본문 -->
+  <div class="wrap">
+    <!-- 제목 -->
+    <div class="top"><h1>결제</h1><a href="/" class="muted">메뉴로</a></div>
+    <!-- 알림 상자 -->
+    <div id="notice" class="notice" style="display:none"></div>
+    <!-- 주문 내용 카드 -->
+    <div class="card">
+      <h2>주문 내용</h2>
+      <!-- 주문 메뉴 표 -->
+      <table><tbody id="item-rows"></tbody></table>
+      <!-- 합계 -->
+      <p style="text-align:right;font-size:20px;font-weight:700;margin:12px 0 0" id="total">-</p>
+    </div>
+    <!-- 결제 카드 -->
+    <div class="card" id="pay-card">
+      <h2>모바일 결제 (모의)</h2>
+      <!-- 모의 결제 설명 -->
+      <p class="muted">실제 서비스에서는 이 자리에 PG(결제대행사) 결제창이 열려요. 이번 구현에서는 버튼으로 결제 승인/거절을 흉내 내요. 결제가 승인되어야 주문번호가 발급되고 트럭에 주문이 들어가요.</p>
+      <!-- 결제하기 버튼 -->
+      <button class="primary block" id="pay-btn">결제하기</button>
+      <!-- 버튼 줄 -->
+      <div class="row" style="margin-top:10px">
+        <!-- 결제 실패 테스트 버튼 -->
+        <button id="fail-btn">결제 실패 테스트</button>
+        <!-- 주문 취소 버튼 -->
+        <button class="danger" id="cancel-btn">주문 취소</button>
+      </div>
+    </div>
+    <!-- 서버 이름 -->
+    <div id="server-tag" class="server-tag"></div>
+  </div>
+
+  <!-- 공통 함수 -->
+  <script src="/common.js"></script>
+  <script>
+    // 주소창에서 token 값을 꺼낸다
+    const params = new URLSearchParams(location.search);
+    // 결제용 토큰
+    const token = params.get("token");
+
+    // 결제 버튼들을 모두 막거나 푸는 함수
+    function setButtons(disabled) {
+      // 결제하기 버튼
+      document.getElementById("pay-btn").disabled = disabled;
+      // 실패 테스트 버튼
+      document.getElementById("fail-btn").disabled = disabled;
+      // 취소 버튼
+      document.getElementById("cancel-btn").disabled = disabled;
+    }
+
+    // 주문 내용을 불러오는 함수
+    async function loadOrder() {
+      // 토큰이 없으면 알린다
+      if (!token) {
+        showNotice("notice", "error", "잘못된 접근이에요. 메뉴에서 다시 주문해 주세요.");
+        setButtons(true);
+        return;
+      }
+      // 서버에 주문 내용을 묻는다
+      const result = await callApi("/api/orders/token/" + encodeURIComponent(token), "GET");
+      // 실패하면 알린다
+      if (!result.ok) {
+        showNotice("notice", "error", result.data.message);
+        setButtons(true);
+        return;
+      }
+      // 주문 정보
+      const order = result.data.order;
+      // 메뉴 표 자리
+      const rows = document.getElementById("item-rows");
+      // 비운다
+      rows.innerHTML = "";
+      // 메뉴를 하나씩 넣는다
+      for (let i = 0; i < order.items.length; i++) {
+        // 지금 메뉴
+        const item = order.items[i];
+        // 표 한 줄
+        const tr = makeEl("tr");
+        // 이름 칸
+        tr.appendChild(makeEl("td", "", item.menu_name + " x" + item.qty));
+        // 금액 칸
+        const priceTd = makeEl("td", "", won(item.unit_price * item.qty));
+        // 금액은 오른쪽 정렬
+        priceTd.style.textAlign = "right";
+        // 줄에 넣는다
+        tr.appendChild(priceTd);
+        // 표에 넣는다
+        rows.appendChild(tr);
+      }
+      // 합계를 보여준다
+      document.getElementById("total").textContent = "합계 " + won(order.total_price);
+      // 이미 결제된 주문이면 상태 화면으로 보낸다
+      if (order.payment_status === "PAID") {
+        goStatus(order.order_no);
+        return;
+      }
+      // 결제 대기가 아니면(취소 등) 버튼을 막는다
+      if (order.status !== "PENDING_PAYMENT") {
+        showNotice("notice", "warn", "취소된 주문이에요. 메뉴에서 다시 주문해 주세요.");
+        setButtons(true);
+      }
+    }
+
+    // 주문 상태 화면으로 이동하는 함수
+    function goStatus(orderNo) {
+      // 내 주문번호를 브라우저에 저장한다 (다시 들어와도 바로 보이게)
+      localStorage.setItem("myOrderNo", String(orderNo));
+      // 상태 화면으로 이동한다
+      location.href = "/status.html?no=" + orderNo;
+    }
+
+    // 결제 요청 함수 (approve가 true면 승인, false면 거절 테스트)
+    async function pay(approve) {
+      // 버튼을 막는다 (두 번 누르기 방지)
+      setButtons(true);
+      // 서버에 결제 승인을 요청한다
+      const result = await callApi("/api/orders/token/" + encodeURIComponent(token) + "/pay", "POST", { approve: approve });
+      // 성공하면 상태 화면으로 이동한다
+      if (result.ok) {
+        goStatus(result.data.order.order_no);
+        return;
+      }
+      // 실패 이유를 보여준다
+      showNotice("notice", "error", result.data.message);
+      // 결제 거절(402)이면 다시 시도할 수 있게 버튼을 푼다
+      if (result.status === 402) {
+        setButtons(false);
+      }
+    }
+
+    // 주문 취소 함수
+    async function cancelOrder() {
+      // 정말 취소할지 묻는다
+      if (!window.confirm("주문을 취소할까요?")) {
+        return;
+      }
+      // 서버에 취소를 요청한다
+      const result = await callApi("/api/orders/token/" + encodeURIComponent(token) + "/cancel", "POST");
+      // 성공하면 메뉴 화면으로
+      if (result.ok) {
+        location.href = "/";
+        return;
+      }
+      // 실패하면 이유를 보여준다
+      showNotice("notice", "error", result.data.message);
+    }
+
+    // 결제하기 버튼 연결
+    document.getElementById("pay-btn").onclick = function () { pay(true); };
+    // 결제 실패 테스트 버튼 연결
+    document.getElementById("fail-btn").onclick = function () { pay(false); };
+    // 취소 버튼 연결
+    document.getElementById("cancel-btn").onclick = cancelOrder;
+    // 처음에 주문 내용을 불러온다
+    loadOrder();
+    // 처리 서버 이름을 보여준다
+    callApi("/api/store", "GET").then(function (r) { if (r.ok) { showServer(r.data.server); } });
+  </script>
+</body>
+</html>

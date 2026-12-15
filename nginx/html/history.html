@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <!-- 한글이 깨지지 않게 utf-8 사용 -->
+  <meta charset="utf-8">
+  <!-- 화면 폭에 맞춘다 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 탭 제목 -->
+  <title>주문 내역 조회</title>
+  <!-- 공통 스타일 -->
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- 넓은 본문 -->
+  <div class="wrap-wide">
+    <!-- 상단 줄 -->
+    <div class="top">
+      <h1>주문 내역 조회</h1>
+      <a class="btn" href="/admin.html">운영자 화면으로</a>
+    </div>
+    <!-- 날짜 선택 카드 -->
+    <div class="card">
+      <div class="row">
+        <!-- 영업일 목록 -->
+        <select id="day-select"></select>
+        <!-- 날짜 직접 입력 -->
+        <input type="date" id="date-input">
+        <!-- 조회 버튼 -->
+        <button class="primary" id="load-btn">조회</button>
+      </div>
+    </div>
+    <!-- 알림 상자 -->
+    <div id="notice" class="notice" style="display:none"></div>
+    <!-- 결과 영역 -->
+    <div id="result" style="display:none">
+      <!-- 영업 정보 -->
+      <p class="muted" id="day-meta"></p>
+      <!-- 합계 숫자 -->
+      <div class="stats" style="margin-bottom:12px">
+        <div class="stat"><span class="muted">받은 주문</span><b id="s-count">0</b></div>
+        <div class="stat"><span class="muted">매출 (취소 제외)</span><b id="s-sales">0원</b></div>
+        <div class="stat"><span class="muted">최종 상태</span><b id="s-status" style="font-size:15px"></b></div>
+      </div>
+      <!-- 메뉴별·결제수단별 합계 -->
+      <div class="admin-grid">
+        <div class="card">
+          <h2>메뉴별 판매</h2>
+          <table><thead><tr><th>메뉴</th><th>수량</th><th>금액</th></tr></thead><tbody id="menu-rows"></tbody></table>
+        </div>
+        <div class="card">
+          <h2>결제 수단별</h2>
+          <table><thead><tr><th>결제 수단</th><th>금액</th></tr></thead><tbody id="pay-rows"></tbody></table>
+        </div>
+      </div>
+      <!-- 주문 목록 -->
+      <div class="card">
+        <h2>주문 목록 (최종 상태)</h2>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>번호</th><th>경로</th><th>메뉴</th><th>금액</th><th>결제</th><th>최종 상태</th><th>접수</th><th>조리 시작</th><th>완료/취소</th></tr></thead>
+            <tbody id="order-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 공통 함수 -->
+  <script src="/common.js"></script>
+  <script>
+    // 관리자 키를 붙여서 API를 부르는 함수
+    function adminApi(path, method, body) {
+      // 저장된 관리자 키로 요청한다
+      return callApi(path, method, body, getAdminKey());
+    }
+
+    // 표에 한 줄을 넣는 함수
+    function addRow(tbody, values) {
+      // 표 한 줄
+      const tr = makeEl("tr");
+      // 칸을 하나씩 넣는다
+      for (let i = 0; i < values.length; i++) {
+        tr.appendChild(makeEl("td", "", values[i]));
+      }
+      // 표에 넣는다
+      tbody.appendChild(tr);
+      // 만든 줄을 돌려준다
+      return tr;
+    }
+
+    // 영업일 목록을 불러오는 함수
+    async function loadDays() {
+      // 서버에 영업일 목록을 묻는다
+      const result = await adminApi("/api/admin/days", "GET");
+      // 선택 상자
+      const select = document.getElementById("day-select");
+      // 비운다
+      select.innerHTML = "";
+      // 실패하거나 영업일이 없으면
+      if (!result.ok || result.data.days.length === 0) {
+        select.appendChild(makeEl("option", "", "영업 기록 없음"));
+        return;
+      }
+      // 영업일을 하나씩 넣는다
+      for (let i = 0; i < result.data.days.length; i++) {
+        // 지금 영업일
+        const day = result.data.days[i];
+        // 보여줄 글자
+        let label = day.biz_date + " (" + day.order_count + "건)";
+        // 영업 중이면 표시
+        if (day.is_open) {
+          label = label + " · 영업 중";
+        }
+        // 선택지를 만든다
+        const option = makeEl("option", "", label);
+        // 값은 날짜
+        option.value = day.biz_date;
+        // 상자에 넣는다
+        select.appendChild(option);
+      }
+      // 날짜 입력칸에도 첫 날짜를 넣는다
+      document.getElementById("date-input").value = result.data.days[0].biz_date;
+    }
+
+    // 내역을 불러오는 함수
+    async function loadHistory(dateText) {
+      // 날짜가 없으면 알린다
+      if (!dateText) {
+        showNotice("notice", "error", "날짜를 선택해 주세요.");
+        return;
+      }
+      // 서버에 내역을 묻는다
+      const result = await adminApi("/api/admin/history?date=" + encodeURIComponent(dateText), "GET");
+      // 결과 영역
+      const area = document.getElementById("result");
+      // 실패하면 알린다
+      if (!result.ok) {
+        area.style.display = "none";
+        showNotice("notice", "error", result.data.message);
+        return;
+      }
+      // 내역 데이터
+      const data = result.data;
+      // 그날 영업 기록이 없으면 알린다
+      if (data.summary === null) {
+        area.style.display = "none";
+        showNotice("notice", "warn", dateText + "에는 영업 기록이 없어요.");
+        return;
+      }
+      // 알림을 지운다
+      showNotice("notice", "", "");
+      // 결과 영역을 보여준다
+      area.style.display = "block";
+      // 영업 시간 글자
+      let meta = dateText + " · " + shortTime(data.opened_at) + " 영업 시작";
+      // 종료 시각이 있으면 붙인다
+      if (data.closed_at) {
+        meta = meta + " ~ " + shortTime(data.closed_at) + " 영업 종료";
+      }
+      // 아직 영업 중이면 표시
+      if (data.is_open) {
+        meta = meta + " (아직 영업 중)";
+      }
+      // 영업 정보를 넣는다
+      document.getElementById("day-meta").textContent = meta;
+      // 받은 주문 수
+      document.getElementById("s-count").textContent = data.summary.order_count + "건";
+      // 매출
+      document.getElementById("s-sales").textContent = won(data.summary.total_sales);
+      // 상태별 개수 글자
+      const statusParts = [];
+      // 상태를 하나씩 붙인다
+      for (const label in data.summary.status_count) {
+        statusParts.push(label + " " + data.summary.status_count[label]);
+      }
+      // 상태별 개수를 넣는다
+      document.getElementById("s-status").textContent = statusParts.join(" · ");
+      // 메뉴별 표
+      const menuRows = document.getElementById("menu-rows");
+      // 비운다
+      menuRows.innerHTML = "";
+      // 메뉴를 하나씩 넣는다
+      for (let i = 0; i < data.summary.menus.length; i++) {
+        // 지금 메뉴
+        const menu = data.summary.menus[i];
+        // 한 줄 넣는다
+        addRow(menuRows, [menu.name, menu.qty + "개", won(menu.sales)]);
+      }
+      // 결제 수단별 표
+      const payRows = document.getElementById("pay-rows");
+      // 비운다
+      payRows.innerHTML = "";
+      // 결제 수단을 하나씩 넣는다
+      for (const label in data.summary.payment_sum) {
+        addRow(payRows, [label, won(data.summary.payment_sum[label])]);
+      }
+      // 주문 표
+      const orderRows = document.getElementById("order-rows");
+      // 비운다
+      orderRows.innerHTML = "";
+      // 주문이 없으면 안내
+      if (data.orders.length === 0) {
+        addRow(orderRows, ["받은 주문이 없어요."]);
+      }
+      // 주문을 하나씩 넣는다
+      for (let i = 0; i < data.orders.length; i++) {
+        // 지금 주문
+        const order = data.orders[i];
+        // 마지막 시각 (완료 또는 취소)
+        let endTime = shortTime(order.done_at);
+        // 취소면 취소 시각
+        if (order.status === "CANCELED") {
+          endTime = shortTime(order.canceled_at);
+        }
+        // 한 줄 넣는다
+        const tr = addRow(orderRows, [
+          order.order_no + "번",
+          order.channel_label,
+          itemsText(order.items),
+          won(order.total_price),
+          order.payment_label,
+          order.status_label,
+          shortTime(order.paid_at),
+          shortTime(order.cooking_at),
+          endTime,
+        ]);
+        // 상태 칸(6번째)을 배지 모양으로 바꾼다
+        tr.children[5].innerHTML = "";
+        tr.children[5].appendChild(makeEl("span", "badge s-" + order.status, order.status_label));
+      }
+    }
+
+    // 화면을 시작하는 함수
+    async function start() {
+      // 관리자 로그인을 확인한다
+      const okLogin = await ensureAdmin();
+      // 로그인하지 않으면 멈춘다
+      if (!okLogin) {
+        showNotice("notice", "error", "관리자 키가 있어야 사용할 수 있어요.");
+        return;
+      }
+      // 영업일 목록을 불러온다
+      await loadDays();
+      // 선택 상자를 바꾸면 그 날짜로 조회한다
+      document.getElementById("day-select").onchange = function () {
+        // 고른 날짜
+        const value = document.getElementById("day-select").value;
+        // 날짜 입력칸에도 넣는다
+        document.getElementById("date-input").value = value;
+        // 조회한다
+        loadHistory(value);
+      };
+      // 조회 버튼을 누르면 날짜 입력칸의 날짜로 조회한다
+      document.getElementById("load-btn").onclick = function () {
+        loadHistory(document.getElementById("date-input").value);
+      };
+      // 처음에는 가장 최근 영업일을 보여준다
+      loadHistory(document.getElementById("date-input").value);
+    }
+
+    // 시작한다
+    start();
+  </script>
+</body>
+</html>

@@ -1,0 +1,40 @@
+# 로컬 테스트·비상용 설정: compose.yaml 위에 MySQL 컨테이너를 더한다
+# 실행: docker compose -f compose.yaml -f compose.local.yaml up -d --build
+services:
+  # MySQL 데이터베이스
+  db:
+    # MySQL 8.4 공식 이미지
+    image: mysql:8.4
+    # 한국 시간대와 utf8mb4를 기본으로 쓴다
+    command: ["--default-time-zone=+09:00", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    # DB 계정 설정 (.env 값을 사용)
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}
+      MYSQL_DATABASE: ${DB_NAME}
+      MYSQL_USER: ${DB_USER}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+    # 데이터를 컨테이너 밖(Docker 볼륨)에 저장해서 재시작해도 남게 한다
+    volumes:
+      - db-data:/var/lib/mysql
+    # DB가 실제로 응답할 수 있는지 검사한다
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${DB_PASSWORD}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    # 자동으로 다시 켠다
+    restart: unless-stopped
+
+  # api는 RDS 대신 이 db 컨테이너에 접속한다
+  api:
+    # DB 주소를 db 컨테이너 이름으로 바꾼다
+    environment:
+      DB_HOST: db
+    # db가 응답할 준비가 될 때까지 기다린다 (기본 depends_on은 준비까지 안 기다림)
+    depends_on:
+      db:
+        condition: service_healthy
+
+# DB 데이터를 저장할 Docker 볼륨
+volumes:
+  db-data:

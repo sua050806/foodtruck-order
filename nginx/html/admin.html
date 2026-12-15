@@ -1,0 +1,570 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <!-- 한글이 깨지지 않게 utf-8 사용 -->
+  <meta charset="utf-8">
+  <!-- 태블릿 화면 폭에 맞춘다 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 탭 제목 -->
+  <title>운영자 화면</title>
+  <!-- 공통 스타일 -->
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- 넓은 본문 -->
+  <div class="wrap-wide">
+    <!-- 상단 줄 -->
+    <div class="top">
+      <!-- 제목과 영업 상태 -->
+      <div class="row">
+        <h1>운영자 화면</h1>
+        <span id="day-badge" class="badge">확인 중</span>
+        <span id="day-info" class="muted"></span>
+      </div>
+      <!-- 상단 버튼들 -->
+      <div class="row">
+        <button id="day-btn" class="primary">영업 시작</button>
+        <a class="btn" href="/history.html">내역 조회</a>
+        <button id="qr-btn">손님용 QR</button>
+      </div>
+    </div>
+    <!-- 손님용 QR 상자 (처음에는 숨김) -->
+    <div class="card" id="qr-box" style="display:none;text-align:center">
+      <p class="muted" style="margin-top:0">손님이 이 QR을 찍으면 주문 화면으로 이동해요.</p>
+      <div id="qr" style="display:inline-block"></div>
+      <p id="qr-url" class="muted"></p>
+    </div>
+    <!-- 알림 상자 -->
+    <div id="notice" class="notice" style="display:none"></div>
+
+    <!-- 2단 배치 -->
+    <div class="admin-grid">
+      <!-- 왼쪽: 주문 현황 -->
+      <div>
+        <div class="card">
+          <h2>진행 중인 주문 <span id="active-count" class="muted"></span></h2>
+          <!-- 진행 중 주문 목록 자리 -->
+          <div id="active-list"><p class="muted">불러오는 중...</p></div>
+        </div>
+        <div class="card">
+          <h2>완료·취소된 주문 <span class="muted">(최근 10건)</span></h2>
+          <!-- 끝난 주문 목록 자리 -->
+          <div id="finished-list"></div>
+        </div>
+      </div>
+
+      <!-- 오른쪽: 현장 주문과 품절 관리 -->
+      <div>
+        <div class="card">
+          <h2>현장 주문 입력</h2>
+          <!-- 메뉴 버튼 자리 -->
+          <div id="onsite-menus" class="menu-buttons"></div>
+          <!-- 담은 메뉴 자리 -->
+          <div id="onsite-cart" style="margin-top:12px"></div>
+          <!-- 결제 수단 선택 -->
+          <div class="row" style="margin:12px 0">
+            <span class="muted">결제 수단</span>
+            <label><input type="radio" name="pay" value="CARD" checked> 카드(POS)</label>
+            <label><input type="radio" name="pay" value="TRANSFER"> 계좌이체</label>
+          </div>
+          <!-- 접수 버튼 -->
+          <button class="primary block" id="onsite-btn" disabled>결제 확인 후 접수</button>
+        </div>
+        <div class="card">
+          <h2>메뉴 품절 관리</h2>
+          <!-- 품절 관리 목록 자리 -->
+          <div id="soldout-list"></div>
+        </div>
+      </div>
+    </div>
+    <!-- 서버 이름 -->
+    <div id="server-tag" class="server-tag"></div>
+  </div>
+
+  <!-- QR 코드를 그리는 라이브러리 -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <!-- 공통 함수 -->
+  <script src="/common.js"></script>
+  <script>
+    // 메뉴 목록을 저장할 변수
+    let menus = [];
+    // 현장 주문 장바구니 (메뉴 번호 -> 수량)
+    const onsiteCart = {};
+    // 영업 중인지 저장할 변수
+    let isOpen = false;
+    // QR을 이미 그렸는지 저장할 변수
+    let qrDrawn = false;
+
+    // 관리자 키를 붙여서 API를 부르는 함수
+    function adminApi(path, method, body) {
+      // 저장된 관리자 키로 요청한다
+      return callApi(path, method, body, getAdminKey());
+    }
+
+    // 영업 상태를 불러오는 함수
+    async function loadDay() {
+      // 서버에 영업 상태를 묻는다
+      const result = await adminApi("/api/admin/day", "GET");
+      // 실패하면 멈춘다
+      if (!result.ok) {
+        return;
+      }
+      // 영업 상태를 저장한다
+      isOpen = result.data.is_open;
+      // 배지
+      const badge = document.getElementById("day-badge");
+      // 영업 버튼
+      const btn = document.getElementById("day-btn");
+      // 영업 정보 글자
+      const info = document.getElementById("day-info");
+      // 영업 중이면
+      if (isOpen) {
+        badge.className = "badge open";
+        badge.textContent = "영업 중";
+        btn.textContent = "영업 종료";
+        btn.className = "danger";
+        info.textContent = result.data.biz_date + " · " + shortTime(result.data.opened_at) + " 시작";
+      } else {
+        badge.className = "badge closed";
+        badge.textContent = "영업 종료";
+        btn.textContent = "영업 시작";
+        btn.className = "primary";
+        info.textContent = "";
+      }
+      // 현장 주문 버튼 상태를 다시 계산한다
+      drawOnsiteCart();
+    }
+
+    // 영업 시작/종료 버튼을 눌렀을 때
+    async function toggleDay() {
+      // 영업 중이면 종료, 아니면 시작
+      let path = "/api/admin/day/open";
+      // 영업 중이면
+      if (isOpen) {
+        // 정말 종료할지 묻는다
+        if (!window.confirm("영업을 종료할까요? 종료하면 모바일 주문을 받지 않아요.")) {
+          return;
+        }
+        // 종료 주소로 바꾼다
+        path = "/api/admin/day/close";
+      }
+      // 서버에 요청한다
+      const result = await adminApi(path, "POST");
+      // 결과 메시지를 보여준다
+      if (result.ok) {
+        showNotice("notice", "info", result.data.message);
+      } else {
+        showNotice("notice", "error", result.data.message);
+      }
+      // 영업 상태와 주문을 다시 불러온다
+      await loadDay();
+      await loadOrders();
+    }
+
+    // 주문 카드 하나를 만드는 함수
+    function makeOrderCard(order) {
+      // 카드 상자
+      const card = makeEl("div", "order-card " + order.status);
+      // 윗줄
+      const head = makeEl("div", "order-head");
+      // 주문번호
+      head.appendChild(makeEl("span", "order-no", order.order_no + "번"));
+      // 경로 배지
+      let channelClass = "badge mobile";
+      // 현장이면 파란 배지
+      if (order.channel === "ONSITE") {
+        channelClass = "badge onsite";
+      }
+      // 경로 배지를 넣는다
+      head.appendChild(makeEl("span", channelClass, order.channel_label));
+      // 상태 배지를 넣는다
+      head.appendChild(makeEl("span", "badge s-" + order.status, order.status_label));
+      // 접수 시각을 넣는다
+      head.appendChild(makeEl("span", "muted", shortTime(order.paid_at) + " 접수"));
+      // 윗줄을 카드에 넣는다
+      card.appendChild(head);
+      // 메뉴 내용
+      card.appendChild(makeEl("div", "", itemsText(order.items)));
+      // 금액과 결제 수단
+      card.appendChild(makeEl("div", "muted", won(order.total_price) + " · " + order.payment_label + " (결제완료)"));
+      // 버튼 줄
+      const actions = makeEl("div", "order-actions");
+      // 접수 상태면 조리 시작 버튼
+      if (order.status === "RECEIVED") {
+        // 조리 시작 버튼
+        const cookBtn = makeEl("button", "primary", "조리 시작");
+        // 누르면 조리중으로
+        cookBtn.onclick = function () { changeStatus(order, "COOKING"); };
+        // 버튼 줄에 넣는다
+        actions.appendChild(cookBtn);
+      }
+      // 조리중이면 완료 버튼
+      if (order.status === "COOKING") {
+        // 완료 버튼
+        const doneBtn = makeEl("button", "ok", "조리 완료");
+        // 누르면 완료로
+        doneBtn.onclick = function () { changeStatus(order, "DONE"); };
+        // 버튼 줄에 넣는다
+        actions.appendChild(doneBtn);
+      }
+      // 진행 중이면 취소 버튼
+      if (order.status === "RECEIVED" || order.status === "COOKING") {
+        // 취소 버튼
+        const cancelBtn = makeEl("button", "danger", "취소");
+        // 누르면 취소로
+        cancelBtn.onclick = function () { changeStatus(order, "CANCELED"); };
+        // 버튼 줄에 넣는다
+        actions.appendChild(cancelBtn);
+        // 버튼 줄을 카드에 넣는다
+        card.appendChild(actions);
+      }
+      // 완성된 카드를 돌려준다
+      return card;
+    }
+
+    // 주문 목록을 불러와 그리는 함수
+    async function loadOrders() {
+      // 서버에 주문 목록을 묻는다
+      const result = await adminApi("/api/admin/orders", "GET");
+      // 실패하면 멈춘다
+      if (!result.ok) {
+        return;
+      }
+      // 처리 서버 이름을 보여준다
+      showServer(result.data.server);
+      // 진행 중 목록 자리
+      const activeList = document.getElementById("active-list");
+      // 끝난 목록 자리
+      const finishedList = document.getElementById("finished-list");
+      // 둘 다 비운다
+      activeList.innerHTML = "";
+      finishedList.innerHTML = "";
+      // 진행 중 개수
+      let activeCount = 0;
+      // 끝난 주문을 모을 배열
+      const finished = [];
+      // 주문 목록
+      const orders = result.data.orders;
+      // 주문을 번호 순서대로 하나씩 확인한다
+      for (let i = 0; i < orders.length; i++) {
+        // 지금 주문
+        const order = orders[i];
+        // 진행 중(접수·조리중)이면 위 목록에
+        if (order.status === "RECEIVED" || order.status === "COOKING") {
+          activeList.appendChild(makeOrderCard(order));
+          activeCount = activeCount + 1;
+        } else {
+          // 끝난 주문은 따로 모은다
+          finished.push(order);
+        }
+      }
+      // 진행 중 주문이 없으면 안내
+      if (activeCount === 0) {
+        activeList.appendChild(makeEl("p", "muted", "진행 중인 주문이 없어요."));
+      }
+      // 진행 중 개수를 보여준다
+      document.getElementById("active-count").textContent = activeCount + "건";
+      // 끝난 주문은 최근 것부터 10개만 보여준다
+      let shown = 0;
+      // 뒤에서부터 확인한다
+      for (let j = finished.length - 1; j >= 0; j--) {
+        // 10개를 넘으면 멈춘다
+        if (shown >= 10) {
+          break;
+        }
+        // 카드를 넣는다
+        finishedList.appendChild(makeOrderCard(finished[j]));
+        // 개수를 센다
+        shown = shown + 1;
+      }
+      // 끝난 주문이 없으면 안내
+      if (shown === 0) {
+        finishedList.appendChild(makeEl("p", "muted", "아직 없어요."));
+      }
+    }
+
+    // 주문 상태를 바꾸는 함수
+    async function changeStatus(order, newStatus) {
+      // 취소는 한 번 더 확인한다
+      if (newStatus === "CANCELED") {
+        if (!window.confirm(order.order_no + "번 주문을 취소할까요? (환불은 POS·계좌에서 따로 처리)")) {
+          return;
+        }
+      }
+      // 서버에 상태 변경을 요청한다
+      const result = await adminApi("/api/admin/orders/" + order.id + "/status", "PATCH", { status: newStatus });
+      // 실패하면 이유를 보여준다
+      if (!result.ok) {
+        showNotice("notice", "error", result.data.message);
+      } else {
+        // 성공하면 알림을 지운다
+        showNotice("notice", "", "");
+      }
+      // 목록을 다시 불러온다
+      await loadOrders();
+    }
+
+    // 메뉴를 불러오는 함수
+    async function loadMenus() {
+      // 서버에 메뉴를 묻는다
+      const result = await callApi("/api/menus", "GET");
+      // 실패하면 멈춘다
+      if (!result.ok) {
+        return;
+      }
+      // 메뉴를 저장한다
+      menus = result.data.menus;
+      // 현장 주문 메뉴 버튼을 그린다
+      drawOnsiteMenus();
+      // 품절 관리 목록을 그린다
+      drawSoldOutList();
+      // 장바구니를 다시 그린다
+      drawOnsiteCart();
+    }
+
+    // 현장 주문 메뉴 버튼을 그리는 함수
+    function drawOnsiteMenus() {
+      // 버튼 자리
+      const box = document.getElementById("onsite-menus");
+      // 비운다
+      box.innerHTML = "";
+      // 메뉴를 하나씩 버튼으로 만든다
+      for (let i = 0; i < menus.length; i++) {
+        // 지금 메뉴
+        const menu = menus[i];
+        // 버튼 글자
+        let label = menu.name + "\n" + won(menu.price);
+        // 품절이면 글자를 바꾼다
+        if (menu.sold_out) {
+          label = menu.name + "\n품절";
+        }
+        // 버튼을 만든다
+        const btn = makeEl("button", "", label);
+        // 줄바꿈이 보이게 한다
+        btn.style.whiteSpace = "pre-line";
+        // 품절이면 누를 수 없다
+        btn.disabled = menu.sold_out;
+        // 누르면 1개 담는다
+        btn.onclick = function () { changeOnsite(menu.id, 1); };
+        // 자리에 넣는다
+        box.appendChild(btn);
+      }
+    }
+
+    // 현장 주문 수량을 바꾸는 함수
+    function changeOnsite(menuId, diff) {
+      // 지금 수량
+      let current = 0;
+      // 담겨 있으면 그 수량
+      if (onsiteCart[menuId]) {
+        current = onsiteCart[menuId];
+      }
+      // 새 수량
+      const next = current + diff;
+      // 0 이하면 뺀다
+      if (next <= 0) {
+        delete onsiteCart[menuId];
+      } else if (next <= 20) {
+        // 20개 이하면 저장한다
+        onsiteCart[menuId] = next;
+      }
+      // 장바구니를 다시 그린다
+      drawOnsiteCart();
+    }
+
+    // 현장 주문 장바구니를 그리는 함수
+    function drawOnsiteCart() {
+      // 장바구니 자리
+      const box = document.getElementById("onsite-cart");
+      // 비운다
+      box.innerHTML = "";
+      // 합계 금액
+      let total = 0;
+      // 담긴 종류 수
+      let lines = 0;
+      // 메뉴를 하나씩 확인한다
+      for (let i = 0; i < menus.length; i++) {
+        // 지금 메뉴
+        const menu = menus[i];
+        // 담겨 있지 않으면 건너뛴다
+        if (!onsiteCart[menu.id]) {
+          continue;
+        }
+        // 품절된 메뉴가 담겨 있으면 뺀다
+        if (menu.sold_out) {
+          delete onsiteCart[menu.id];
+          continue;
+        }
+        // 한 줄
+        const row = makeEl("div", "menu-row");
+        // 이름과 금액
+        row.appendChild(makeEl("div", "", menu.name + " · " + won(menu.price * onsiteCart[menu.id])));
+        // 수량 조절 묶음
+        const qtyBox = makeEl("div", "qty");
+        // 빼기 버튼
+        const minus = makeEl("button", "", "−");
+        // 누르면 1개 뺀다
+        minus.onclick = function () { changeOnsite(menu.id, -1); };
+        // 더하기 버튼
+        const plus = makeEl("button", "", "+");
+        // 누르면 1개 더한다
+        plus.onclick = function () { changeOnsite(menu.id, 1); };
+        // 묶음에 넣는다
+        qtyBox.appendChild(minus);
+        qtyBox.appendChild(makeEl("span", "", String(onsiteCart[menu.id])));
+        qtyBox.appendChild(plus);
+        // 줄에 넣는다
+        row.appendChild(qtyBox);
+        // 장바구니에 넣는다
+        box.appendChild(row);
+        // 합계를 더한다
+        total = total + menu.price * onsiteCart[menu.id];
+        // 종류 수를 센다
+        lines = lines + 1;
+      }
+      // 접수 버튼
+      const btn = document.getElementById("onsite-btn");
+      // 담긴 게 없으면 안내
+      if (lines === 0) {
+        box.appendChild(makeEl("p", "muted", "메뉴 버튼을 눌러 담으세요."));
+      }
+      // 버튼 글자에 합계를 넣는다
+      btn.textContent = "결제 확인 후 접수 (" + won(total) + ")";
+      // 영업 중이고 담긴 게 있어야 누를 수 있다
+      btn.disabled = !(isOpen && lines > 0);
+    }
+
+    // 현장 주문을 접수하는 함수
+    async function submitOnsite() {
+      // 보낼 메뉴 목록
+      const items = [];
+      // 장바구니를 하나씩 확인한다
+      for (const menuId in onsiteCart) {
+        // 메뉴 번호와 수량을 넣는다
+        items.push({ menu_id: Number(menuId), qty: onsiteCart[menuId] });
+      }
+      // 선택한 결제 수단
+      const method = document.querySelector("input[name=pay]:checked").value;
+      // 버튼을 잠깐 막는다
+      document.getElementById("onsite-btn").disabled = true;
+      // 서버에 현장 주문을 보낸다
+      const result = await adminApi("/api/admin/orders", "POST", { items: items, payment_method: method });
+      // 성공하면
+      if (result.ok) {
+        // 받은 번호를 크게 알려준다
+        showNotice("notice", "info", result.data.order.order_no + "번 주문을 접수했어요. 손님께 주문번호를 알려주세요.");
+        // 장바구니를 비운다
+        for (const key in onsiteCart) {
+          delete onsiteCart[key];
+        }
+      } else {
+        // 실패하면 이유를 보여준다
+        showNotice("notice", "error", result.data.message);
+      }
+      // 메뉴와 주문을 다시 불러온다
+      await loadMenus();
+      await loadOrders();
+    }
+
+    // 품절 관리 목록을 그리는 함수
+    function drawSoldOutList() {
+      // 목록 자리
+      const box = document.getElementById("soldout-list");
+      // 비운다
+      box.innerHTML = "";
+      // 메뉴를 하나씩 그린다
+      for (let i = 0; i < menus.length; i++) {
+        // 지금 메뉴
+        const menu = menus[i];
+        // 한 줄
+        const row = makeEl("div", "menu-row");
+        // 메뉴 이름
+        row.appendChild(makeEl("div", "menu-name", menu.name));
+        // 버튼 글자와 모양
+        let label = "품절로 바꾸기";
+        // 버튼 클래스
+        let cls = "danger";
+        // 이미 품절이면 해제 버튼
+        if (menu.sold_out) {
+          label = "품절 해제";
+          cls = "ok";
+        }
+        // 버튼을 만든다
+        const btn = makeEl("button", cls, label);
+        // 누르면 품절 여부를 뒤집는다
+        btn.onclick = function () { toggleSoldOut(menu); };
+        // 줄에 넣는다
+        row.appendChild(btn);
+        // 목록에 넣는다
+        box.appendChild(row);
+      }
+    }
+
+    // 품절 여부를 바꾸는 함수
+    async function toggleSoldOut(menu) {
+      // 서버에 반대 값으로 바꿔 달라고 요청한다
+      const result = await adminApi("/api/admin/menus/" + menu.id, "PATCH", { sold_out: !menu.sold_out });
+      // 실패하면 이유를 보여준다
+      if (!result.ok) {
+        showNotice("notice", "error", result.data.message);
+      } else if (result.data.sold_out) {
+        // 품절로 바뀌었으면 알린다
+        showNotice("notice", "warn", menu.name + "을(를) 품절로 바꿨어요. 손님 화면에서 주문할 수 없어요.");
+      } else {
+        // 품절 해제되었으면 알린다
+        showNotice("notice", "info", menu.name + " 품절을 해제했어요.");
+      }
+      // 메뉴를 다시 불러온다
+      await loadMenus();
+    }
+
+    // 손님용 QR을 보여주거나 숨기는 함수
+    function toggleQr() {
+      // QR 상자
+      const box = document.getElementById("qr-box");
+      // 보이면 숨긴다
+      if (box.style.display === "block") {
+        box.style.display = "none";
+        return;
+      }
+      // 상자를 보여준다
+      box.style.display = "block";
+      // 손님 주문 주소
+      const url = location.origin + "/";
+      // 주소 글자를 보여준다
+      document.getElementById("qr-url").textContent = url;
+      // 아직 안 그렸고 라이브러리가 있으면 QR을 그린다
+      if (!qrDrawn && window.QRCode) {
+        new QRCode(document.getElementById("qr"), { text: url, width: 200, height: 200 });
+        qrDrawn = true;
+      }
+    }
+
+    // 화면을 시작하는 함수
+    async function start() {
+      // 관리자 로그인을 확인한다
+      const okLogin = await ensureAdmin();
+      // 로그인하지 않으면 멈춘다
+      if (!okLogin) {
+        showNotice("notice", "error", "관리자 키가 있어야 사용할 수 있어요. 새로고침해서 다시 입력하세요.");
+        return;
+      }
+      // 버튼들에 함수를 연결한다
+      document.getElementById("day-btn").onclick = toggleDay;
+      document.getElementById("onsite-btn").onclick = submitOnsite;
+      document.getElementById("qr-btn").onclick = toggleQr;
+      // 처음 데이터를 불러온다
+      await loadDay();
+      await loadMenus();
+      await loadOrders();
+      // 3초마다 주문 목록을 새로 불러온다 (새 모바일 주문 반영)
+      setInterval(loadOrders, 3000);
+      // 10초마다 영업 상태를 확인한다
+      setInterval(loadDay, 10000);
+    }
+
+    // 시작한다
+    start();
+  </script>
+</body>
+</html>

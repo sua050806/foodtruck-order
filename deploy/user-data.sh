@@ -21,12 +21,15 @@ exec > /var/log/user-data.log 2>&1
 
 # 패키지 목록을 새로 받는다
 apt-get update -y
-# Docker, Docker Compose, Git을 설치한다
-apt-get install -y docker.io docker-compose-v2 git
+# Docker, Docker Compose, Git, MySQL 접속 도구를 설치한다
+apt-get install -y docker.io docker-compose-v2 git mysql-client
 # Docker를 켜고, 재부팅해도 자동으로 켜지게 한다
 systemctl enable --now docker
 # ubuntu 사용자도 sudo 없이 docker를 쓸 수 있게 한다
 usermod -aG docker ubuntu
+
+# RDS에 foodtruck 데이터베이스가 없으면 만든다 (한글이 깨지지 않게 utf8mb4로)
+mysql -h "$DB_HOST" -u admin -p"$DB_PASSWORD" -e "CREATE DATABASE IF NOT EXISTS foodtruck CHARACTER SET utf8mb4"
 
 # 코드를 받을 폴더로 이동한다
 cd /home/ubuntu

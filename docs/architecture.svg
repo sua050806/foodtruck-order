@@ -17,7 +17,7 @@
 
   <!-- 리전 / VPC -->
   <rect x="200" y="60" width="780" height="520" rx="18" fill="#fbfbfa" stroke="#9ca3af" stroke-dasharray="6 5"/>
-  <text x="220" y="86" font-size="14" font-weight="700" fill="#1f2328">AWS 서울 리전 (ap-northeast-2) · 기본 VPC</text>
+  <text x="220" y="86" font-size="14" font-weight="700" fill="#1f2328">AWS 시드니 리전 (ap-southeast-2) · 기본 VPC</text>
 
   <!-- ALB -->
   <rect x="230" y="200" width="150" height="160" rx="12" fill="#efeafd" stroke="#7c6ad8"/>

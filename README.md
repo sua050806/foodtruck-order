@@ -2,7 +2,7 @@
 
 행사장을 다니는 푸드트럭을 위한 주문 서비스입니다. 운영자는 현장에서 계속 주문을 받고, 손님은 휴대폰 웹에서 주문하거나 주문번호로 조리 상태를 확인합니다.
 
-- **배포 주소**: `http://<ALB DNS 이름>/` (손님), `http://<ALB DNS 이름>/admin.html` (운영자)
+- **배포 주소**: http://foodtruck-alb-702033509.ap-southeast-2.elb.amazonaws.com/ (손님), http://foodtruck-alb-702033509.ap-southeast-2.elb.amazonaws.com/admin.html (운영자)
 - **기준**: 트럭 1대, 메뉴 4종 (닭꼬치, 떡볶이, 어묵탕, 수제 레몬에이드)
 
 ## 1. 해결하려는 문제와 기능

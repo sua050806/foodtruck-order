@@ -20,6 +20,8 @@ import socket
 import uuid
 # 관리자 키를 안전하게 비교하기 위한 도구를 불러온다
 import hmac
+# 예상 대기 시간을 올림(ceil) 계산하기 위한 도구를 불러온다
+import math
 # 날짜와 시간을 다루기 위한 도구를 불러온다
 from datetime import datetime, timedelta, timezone
 
@@ -42,6 +44,8 @@ DB_NAME = os.environ.get("DB_NAME", "foodtruck")
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "admin1234")
 # 트럭 이름을 환경변수에서 읽는다
 TRUCK_NAME = os.environ.get("TRUCK_NAME", "달려라 푸드트럭")
+# 진행 중(접수+조리중) 주문이 이 수 이상이면 모바일 주문을 자동으로 막는다 (없으면 15)
+MAX_ACTIVE_ORDERS = int(os.environ.get("MAX_ACTIVE_ORDERS", "15"))
 
 # 지금은 트럭이 한 대라서 트럭 번호를 1로 고정한다 (나중에 트럭이 늘면 이 값만 바꾸면 된다)
 TRUCK_ID = 1
@@ -60,6 +64,8 @@ STATUS_LABELS = {
     "COOKING": "조리중",
     # 조리가 끝나서 음식을 받아가면 되는 상태
     "DONE": "완료",
+    # 손님이 음식을 받아 간 상태
+    "PICKED_UP": "수령완료",
     # 운영자가 주문을 취소한 상태
     "CANCELED": "취소",
     # 결제 전에 손님이 취소했거나 품절·영업 종료로 결제가 막힌 상태
@@ -72,6 +78,8 @@ PAYMENT_LABELS = {
     "CARD": "카드(현장 POS)",
     # 현장에서 계좌이체 확인
     "TRANSFER": "계좌이체(현장)",
+    # 현장에서 현금으로 받음 (거스름돈 계산)
+    "CASH": "현금",
     # 손님 휴대폰에서 모바일 결제 (이번 과제에서는 모의 결제)
     "MOBILE_PAY": "모바일 결제",
 }
@@ -90,10 +98,32 @@ ALLOWED_NEXT_STATUS = {
     "RECEIVED": ["COOKING", "CANCELED"],
     # 조리중인 주문은 완료 또는 취소만 가능
     "COOKING": ["DONE", "CANCELED"],
+    # 완료된 주문은 손님이 받아 가면 수령완료로만 바꿀 수 있다
+    "DONE": ["PICKED_UP"],
 }
 
 # 한 메뉴를 한 번에 주문할 수 있는 최대 수량
 MAX_QTY_PER_MENU = 20
+
+# 조리 기록이 없을 때 쓰는 기본 조리 시간(분)
+DEFAULT_COOK_MINUTES = 5
+# 평균 조리 시간을 낼 때 볼 최근 완료 주문 수
+COOK_SAMPLE_SIZE = 10
+
+# 이미 만들어진 테이블에 나중에 더한 칼럼 목록 (테이블 이름, 칼럼 이름, 칼럼 정의)
+# init_db에서 칼럼이 없을 때만 ALTER TABLE로 추가한다
+ADDED_COLUMNS = [
+    # 메뉴 삭제 표시 (0이면 숨긴 메뉴, 지난 주문 내역을 지키려고 실제로 지우지 않는다)
+    ("menus", "is_active", "TINYINT NOT NULL DEFAULT 1"),
+    # 손님이 음식을 받아 간 시각
+    ("orders", "picked_at", "DATETIME NULL"),
+    # 현금 결제 때 받은 금액
+    ("orders", "cash_received", "INT NULL"),
+    # 현금 결제 때 돌려준 거스름돈
+    ("orders", "cash_change", "INT NULL"),
+    # 운영자가 모바일 주문을 일시 중지했는지 (1이면 중지)
+    ("business_days", "mobile_paused", "TINYINT NOT NULL DEFAULT 0"),
+]
 
 # 처음 실행할 때 만들 테이블들의 SQL 목록
 SCHEMA_SQL = [
@@ -238,6 +268,25 @@ def check_admin():
     return error_response("관리자 키가 올바르지 않아요.", 401)
 
 
+# 칼럼이 없을 때만 테이블에 칼럼을 더하는 함수 (이미 있는 RDS 테이블을 지키면서 칼럼만 추가)
+def add_column_if_missing(cur, table_name, column_name, definition):
+    # 지금 데이터베이스에서 그 테이블에 그 칼럼이 있는지 센다
+    cur.execute(
+        "SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND COLUMN_NAME = %s",
+        (table_name, column_name),
+    )
+    # 센 결과를 꺼낸다
+    found = cur.fetchone()["cnt"]
+    # 이미 있으면 아무것도 하지 않는다
+    if found > 0:
+        return
+    # 없으면 칼럼을 더한다 (이름과 정의는 코드에 적힌 고정 값만 들어간다)
+    cur.execute("ALTER TABLE " + table_name + " ADD COLUMN " + column_name + " " + definition)
+    # 칼럼을 더했다고 로그에 남긴다
+    print("칼럼 추가: " + table_name + "." + column_name, flush=True)
+
+
 # 서버가 켜질 때 테이블을 만들고 기본 메뉴를 넣는 함수
 def init_db():
     # 접속 시도 횟수를 센다
@@ -271,6 +320,10 @@ def init_db():
         for sql in SCHEMA_SQL:
             # 테이블이 없을 때만 만든다
             cur.execute(sql)
+        # 나중에 더한 칼럼을 하나씩 확인한다 (잠금 안이라 여러 서버가 동시에 ALTER하지 않는다)
+        for added in ADDED_COLUMNS:
+            # 칼럼이 없을 때만 더한다
+            add_column_if_missing(cur, added[0], added[1], added[2])
         # 트럭 정보가 없으면 1번 트럭을 넣는다
         cur.execute(
             "INSERT IGNORE INTO trucks (id, name, created_at) VALUES (%s, %s, %s)",
@@ -372,6 +425,12 @@ def order_to_dict(order, items):
     result["done_at"] = time_text(order["done_at"])
     # 취소 시각
     result["canceled_at"] = time_text(order["canceled_at"])
+    # 수령 시각
+    result["picked_at"] = time_text(order.get("picked_at"))
+    # 현금 결제 때 받은 금액 (현금이 아니면 None)
+    result["cash_received"] = order.get("cash_received")
+    # 현금 결제 때 거스름돈 (현금이 아니면 None)
+    result["cash_change"] = order.get("cash_change")
     # 상세 메뉴 목록
     result["items"] = items
     # 완성된 사전을 돌려준다
@@ -423,7 +482,7 @@ def build_order_lines(cur, raw_items):
     for menu_id in menu_order:
         # 이 트럭의 해당 메뉴를 찾는다
         cur.execute(
-            "SELECT id, name, price, sold_out FROM menus WHERE id = %s AND truck_id = %s",
+            "SELECT id, name, price, sold_out, is_active FROM menus WHERE id = %s AND truck_id = %s",
             (menu_id, TRUCK_ID),
         )
         # 찾은 메뉴를 꺼낸다
@@ -431,6 +490,9 @@ def build_order_lines(cur, raw_items):
         # 메뉴가 없으면 거부한다
         if menu is None:
             return None, 0, "없는 메뉴가 포함되어 있어요.", 400
+        # 삭제된(숨긴) 메뉴면 거부한다 (화면을 열어둔 사이에 삭제된 경우)
+        if menu["is_active"] == 0:
+            return None, 0, "'" + menu["name"] + "'은(는) 더 이상 판매하지 않는 메뉴예요.", 409
         # 메뉴가 품절이면 거부한다 (화면을 열어둔 사이에 품절된 경우)
         if menu["sold_out"] == 1:
             return None, 0, "'" + menu["name"] + "'은(는) 품절되어 주문할 수 없어요.", 409
@@ -454,7 +516,9 @@ def build_order_lines(cur, raw_items):
 
 
 # 주문과 주문 상세를 DB에 넣는 함수 (새 주문의 id를 돌려준다)
-def insert_order(cur, day_id, order_no, channel, status, payment_method, payment_status, lines, total, paid_at):
+# cash_received, cash_change는 현금 결제일 때만 값을 넣는다 (아니면 None)
+def insert_order(cur, day_id, order_no, channel, status, payment_method, payment_status, lines, total, paid_at,
+                 cash_received=None, cash_change=None):
     # 결제용 임의 토큰을 만든다 (주문 id를 추측해서 남의 주문을 결제하지 못하게)
     token = uuid.uuid4().hex
     # 지금 시각을 구한다
@@ -462,9 +526,10 @@ def insert_order(cur, day_id, order_no, channel, status, payment_method, payment
     # 주문 한 줄을 넣는다
     cur.execute(
         "INSERT INTO orders (truck_id, business_day_id, order_no, token, channel, status, "
-        "payment_method, payment_status, total_price, created_at, paid_at) "
-        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-        (TRUCK_ID, day_id, order_no, token, channel, status, payment_method, payment_status, total, created, paid_at),
+        "payment_method, payment_status, total_price, created_at, paid_at, cash_received, cash_change) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        (TRUCK_ID, day_id, order_no, token, channel, status, payment_method, payment_status, total, created, paid_at,
+         cash_received, cash_change),
     )
     # 방금 넣은 주문의 id를 가져온다
     order_id = cur.lastrowid
@@ -487,6 +552,158 @@ def next_order_no(cur, day):
     cur.execute("UPDATE business_days SET last_order_no = %s WHERE id = %s", (new_no, day["id"]))
     # 새 번호를 돌려준다
     return new_no
+
+
+# 한 영업일의 진행 중(접수+조리중) 주문 수를 세는 함수
+def count_active_orders(cur, day_id):
+    # 접수·조리중 상태인 주문 수를 센다
+    cur.execute(
+        "SELECT COUNT(*) AS cnt FROM orders WHERE business_day_id = %s AND status IN ('RECEIVED', 'COOKING')",
+        (day_id,),
+    )
+    # 센 결과를 돌려준다
+    return cur.fetchone()["cnt"]
+
+
+# 모바일 주문이 막혔는지 확인하는 함수
+# 돌려주는 값: (막힌 이유, 진행 중 주문 수) / 이유는 "수동", "자동", 안 막혔으면 None
+def mobile_block_reason(cur, day):
+    # 진행 중 주문 수를 센다
+    active = count_active_orders(cur, day["id"])
+    # 운영자가 직접 일시 중지했으면 "수동"
+    if day.get("mobile_paused") == 1:
+        return "수동", active
+    # 진행 중 주문이 최대치 이상이면 "자동"
+    if active >= MAX_ACTIVE_ORDERS:
+        return "자동", active
+    # 막히지 않았으면 None
+    return None, active
+
+
+# 모바일 주문이 막혔을 때 보낼 메시지를 만드는 함수
+def mobile_block_message(active):
+    # 대기 건수를 넣어서 메시지를 만든다
+    return "주문이 많아 잠시 모바일 주문을 받지 않아요 (대기 " + str(active) + "건)"
+
+
+# 한 영업일의 평균 조리 시간(분)을 구하는 함수 (최근 완료 주문 기준, 기록이 없으면 기본값)
+def average_cook_minutes(cur, day_id):
+    # 조리 시작과 완료 시각이 모두 있는 주문을 최근 완료 순으로 가져온다
+    cur.execute(
+        "SELECT cooking_at, done_at FROM orders WHERE business_day_id = %s "
+        "AND cooking_at IS NOT NULL AND done_at IS NOT NULL ORDER BY done_at DESC LIMIT %s",
+        (day_id, COOK_SAMPLE_SIZE),
+    )
+    # 가져온 줄들
+    rows = cur.fetchall()
+    # 기록이 없으면 기본 조리 시간을 돌려준다
+    if len(rows) == 0:
+        return float(DEFAULT_COOK_MINUTES)
+    # 조리 시간(초)을 모두 더할 변수
+    total_seconds = 0.0
+    # 주문을 하나씩 확인한다
+    for row in rows:
+        # 완료 시각에서 조리 시작 시각을 뺀다
+        spent = row["done_at"] - row["cooking_at"]
+        # 걸린 초를 더한다
+        total_seconds = total_seconds + spent.total_seconds()
+    # 평균 초를 구한다
+    average_seconds = total_seconds / len(rows)
+    # 분으로 바꾼다
+    average_minutes = average_seconds / 60.0
+    # 소수 첫째 자리까지 반올림해서 돌려준다
+    return round(average_minutes, 1)
+
+
+# 주문 하나의 예상 대기 시간(분)을 구하는 함수
+def estimate_minutes(order, waiting_ahead, average_minutes):
+    # 접수 상태면 (앞 대기 수 + 1) x 평균 조리 시간
+    if order["status"] == "RECEIVED":
+        # 기다릴 시간을 구한다
+        wait = (waiting_ahead + 1) * average_minutes
+        # 분 단위로 올림해서 돌려준다
+        return int(math.ceil(wait))
+    # 조리중이면 평균 조리 시간에서 조리 시작 후 지난 시간을 뺀다
+    if order["status"] == "COOKING":
+        # 조리 시작 후 지난 시간
+        passed = now_kst() - order["cooking_at"]
+        # 지난 시간을 분으로 바꾼다
+        passed_minutes = passed.total_seconds() / 60.0
+        # 남은 시간을 분 단위로 올림한다
+        left = int(math.ceil(average_minutes - passed_minutes))
+        # 최소 1분으로 둔다
+        if left < 1:
+            left = 1
+        # 남은 시간을 돌려준다
+        return left
+    # 완료 이후(완료·수령완료·취소)면 0
+    return 0
+
+
+# 메뉴 이름을 검사하는 함수 (돌려주는 값: (정리된 이름, 오류 메시지))
+def check_menu_name(raw_name):
+    # 글자가 아니면 거부한다
+    if not isinstance(raw_name, str):
+        return None, "메뉴 이름을 입력해 주세요."
+    # 앞뒤 빈칸을 지운다
+    name = raw_name.strip()
+    # 비어 있으면 거부한다
+    if name == "":
+        return None, "메뉴 이름을 입력해 주세요."
+    # 너무 길면 거부한다 (DB 칸 크기 100자)
+    if len(name) > 100:
+        return None, "메뉴 이름은 100자 이하로 입력해 주세요."
+    # 정리된 이름을 돌려준다
+    return name, None
+
+
+# 메뉴 가격을 검사하는 함수 (돌려주는 값: (가격, 오류 메시지))
+def check_menu_price(raw_price):
+    # true/false는 숫자로 보지 않는다
+    if isinstance(raw_price, bool):
+        return None, "가격은 숫자로 입력해 주세요."
+    # 정수가 아니면 거부한다 (글자나 소수 포함)
+    if not isinstance(raw_price, int):
+        return None, "가격은 숫자로 입력해 주세요."
+    # 0 이하면 거부한다
+    if raw_price <= 0:
+        return None, "가격은 0원보다 커야 해요."
+    # 검사한 가격을 돌려준다
+    return raw_price, None
+
+
+# 활성 메뉴 중에 같은 이름이 있는지 확인하는 함수 (skip_id는 자기 자신을 빼고 볼 때 사용)
+def menu_name_taken(cur, name, skip_id):
+    # 같은 이름인 활성 메뉴 수를 센다 (자기 자신은 뺀다)
+    cur.execute(
+        "SELECT COUNT(*) AS cnt FROM menus WHERE truck_id = %s AND is_active = 1 AND name = %s AND id <> %s",
+        (TRUCK_ID, name, skip_id),
+    )
+    # 1개 이상이면 이미 있는 이름이다
+    return cur.fetchone()["cnt"] > 0
+
+
+# DB의 메뉴 한 줄을 화면에 보낼 모양으로 바꾸는 함수 (운영자용)
+def menu_to_dict(row):
+    # 품절 여부를 True/False로 바꾼다
+    sold_out = False
+    # DB 값이 1이면 품절
+    if row["sold_out"] == 1:
+        sold_out = True
+    # 판매 중 여부를 True/False로 바꾼다
+    is_active = False
+    # DB 값이 1이면 판매 중
+    if row["is_active"] == 1:
+        is_active = True
+    # 메뉴 정보를 사전으로 돌려준다
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "price": row["price"],
+        "sold_out": sold_out,
+        "is_active": is_active,
+        "sort_order": row["sort_order"],
+    }
 
 
 # 처리 중 예상 못 한 오류가 나면 JSON으로 알려주는 함수
@@ -546,8 +763,29 @@ def store_info():
         # 영업일이 있으면 영업 중이다
         if day is not None:
             is_open = True
+        # 모바일 주문을 받을 수 있는지 (영업 중이 아니면 False)
+        mobile_open = False
+        # 막힌 이유 ("수동" / "자동" / 없으면 None)
+        pause_reason = None
+        # 진행 중 주문 수
+        active_count = 0
+        # 영업 중이면 막혔는지 확인한다
+        if day is not None:
+            # 막힌 이유와 진행 중 주문 수를 구한다
+            pause_reason, active_count = mobile_block_reason(cur, day)
+            # 막힌 이유가 없으면 모바일 주문을 받을 수 있다
+            if pause_reason is None:
+                mobile_open = True
         # 결과를 돌려준다
-        return jsonify({"ok": True, "truck_name": TRUCK_NAME, "is_open": is_open, "server": SERVER_NAME})
+        return jsonify({
+            "ok": True,
+            "truck_name": TRUCK_NAME,
+            "is_open": is_open,
+            "mobile_open": mobile_open,
+            "pause_reason": pause_reason,
+            "active_count": active_count,
+            "server": SERVER_NAME,
+        })
     # 성공하든 실패하든 마지막에 실행한다
     finally:
         # 커서를 닫는다
@@ -565,9 +803,9 @@ def list_menus():
     cur = conn.cursor()
     # 마지막에 연결을 꼭 닫기 위해 try를 쓴다
     try:
-        # 이 트럭의 메뉴를 정렬 순서대로 가져온다
+        # 이 트럭의 판매 중인(삭제되지 않은) 메뉴를 정렬 순서대로 가져온다
         cur.execute(
-            "SELECT id, name, price, sold_out FROM menus WHERE truck_id = %s ORDER BY sort_order, id",
+            "SELECT id, name, price, sold_out FROM menus WHERE truck_id = %s AND is_active = 1 ORDER BY sort_order, id",
             (TRUCK_ID,),
         )
         # 가져온 메뉴 줄들
@@ -585,6 +823,92 @@ def list_menus():
             menus.append({"id": row["id"], "name": row["name"], "price": row["price"], "sold_out": sold_out})
         # 메뉴 목록을 돌려준다
         return jsonify({"ok": True, "menus": menus})
+    # 성공하든 실패하든 마지막에 실행한다
+    finally:
+        # 커서를 닫는다
+        cur.close()
+        # 연결을 닫는다
+        conn.close()
+
+
+# 손님 호출 화면 API (로그인 없음, 주문번호만 보낸다: 메뉴·금액·결제 정보는 넣지 않는다)
+@app.route("/api/board", methods=["GET"])
+def board():
+    # DB에 접속한다
+    conn = get_conn()
+    # 커서를 만든다
+    cur = conn.cursor()
+    # 마지막에 연결을 꼭 닫기 위해 try를 쓴다
+    try:
+        # 가장 최근 영업일을 찾는다
+        day = find_latest_day(cur)
+        # 영업일이 없으면 빈 목록을 돌려준다
+        if day is None:
+            return jsonify({"ok": True, "biz_date": None, "is_open": False, "cooking": [], "ready": [],
+                            "new_order_no": None, "new_onsite_nos": [], "server": SERVER_NAME})
+        # 조리중인 주문번호를 번호 순서대로 가져온다
+        cur.execute(
+            "SELECT order_no FROM orders WHERE business_day_id = %s AND status = 'COOKING' ORDER BY order_no",
+            (day["id"],),
+        )
+        # 가져온 줄들
+        cooking_rows = cur.fetchall()
+        # 조리중 번호 목록
+        cooking = []
+        # 번호만 꺼내서 넣는다
+        for row in cooking_rows:
+            cooking.append(row["order_no"])
+        # 완료(수령 전)된 주문번호를 번호 순서대로 가져온다
+        cur.execute(
+            "SELECT order_no FROM orders WHERE business_day_id = %s AND status = 'DONE' ORDER BY order_no",
+            (day["id"],),
+        )
+        # 가져온 줄들
+        ready_rows = cur.fetchall()
+        # 완료 번호 목록
+        ready = []
+        # 번호만 꺼내서 넣는다
+        for row in ready_rows:
+            ready.append(row["order_no"])
+        # 60초 전 시각을 구한다
+        since = now_kst() - timedelta(seconds=60)
+        # 최근 60초 안에 접수된 주문 중 가장 최근 1건의 번호를 가져온다
+        cur.execute(
+            "SELECT order_no FROM orders WHERE business_day_id = %s AND order_no IS NOT NULL "
+            "AND paid_at >= %s ORDER BY paid_at DESC, order_no DESC LIMIT 1",
+            (day["id"], since),
+        )
+        # 찾은 줄
+        newest = cur.fetchone()
+        # 새 주문번호 (없으면 None)
+        new_order_no = None
+        # 찾았으면 번호를 넣는다
+        if newest is not None:
+            new_order_no = newest["order_no"]
+        # 최근 60초 안에 접수된 현장 주문 번호를 오래된 순으로 가져온다 (호출 화면에서 주문별 QR을 띄우기 위해)
+        cur.execute(
+            "SELECT order_no FROM orders WHERE business_day_id = %s AND channel = 'ONSITE' "
+            "AND order_no IS NOT NULL AND paid_at >= %s ORDER BY paid_at, order_no",
+            (day["id"], since),
+        )
+        # 가져온 줄들
+        onsite_rows = cur.fetchall()
+        # 새 현장 주문 번호 목록
+        new_onsite_nos = []
+        # 번호만 꺼내서 넣는다
+        for row in onsite_rows:
+            new_onsite_nos.append(row["order_no"])
+        # 결과를 돌려준다
+        return jsonify({
+            "ok": True,
+            "biz_date": day["biz_date"].strftime("%Y-%m-%d"),
+            "is_open": day["is_open"] == 1,
+            "cooking": cooking,
+            "ready": ready,
+            "new_order_no": new_order_no,
+            "new_onsite_nos": new_onsite_nos,
+            "server": SERVER_NAME,
+        })
     # 성공하든 실패하든 마지막에 실행한다
     finally:
         # 커서를 닫는다
@@ -616,6 +940,11 @@ def create_mobile_order():
         # 영업 중이 아니면 거부한다
         if day is None:
             return error_response("지금은 영업 시간이 아니라 주문할 수 없어요.", 409)
+        # 모바일 주문이 막혔는지 확인한다 (운영자 일시 중지 또는 주문 폭주)
+        reason, active = mobile_block_reason(cur, day)
+        # 막혔으면 거부한다
+        if reason is not None:
+            return error_response(mobile_block_message(active), 409)
         # 메뉴 목록을 검사하고 정리한다
         lines, total, message, code = build_order_lines(cur, body.get("items"))
         # 검사에서 문제가 있으면 거부한다
@@ -722,18 +1051,27 @@ def pay_order(token):
             conn.commit()
             # 거부한다
             return error_response("영업이 종료되어 결제할 수 없어요.", 409)
+        # 결제 직전에 모바일 주문이 막혔는지 다시 확인한다 (영업일 줄을 잠근 상태라 동시에 통과하지 못한다)
+        reason, active = mobile_block_reason(cur, day)
+        # 막혔으면 주문은 결제 대기로 그대로 두고 거부한다 (나중에 다시 결제 가능)
+        if reason is not None:
+            conn.rollback()
+            return error_response(mobile_block_message(active), 409)
         # 결제 직전에 품절 여부를 다시 확인한다
         items = load_items(cur, order["id"])
         # 품절된 메뉴 이름을 모을 리스트
         sold_out_names = []
         # 주문한 메뉴를 하나씩 확인한다
         for item in items:
-            # 메뉴의 현재 품절 여부를 가져온다
-            cur.execute("SELECT sold_out FROM menus WHERE id = %s", (item["menu_id"],))
+            # 메뉴의 현재 품절·판매 여부를 가져온다
+            cur.execute("SELECT sold_out, is_active FROM menus WHERE id = %s", (item["menu_id"],))
             # 가져온 메뉴
             menu = cur.fetchone()
             # 메뉴가 없어졌거나 품절이면 이름을 모은다
             if menu is None or menu["sold_out"] == 1:
+                sold_out_names.append(item["menu_name"])
+            # 삭제된 메뉴도 이름을 모은다
+            elif menu["is_active"] == 0:
                 sold_out_names.append(item["menu_name"])
         # 품절된 메뉴가 있으면 결제 취소로 바꾸고 거부한다
         if len(sold_out_names) > 0:
@@ -852,6 +1190,10 @@ def get_order_by_no(order_no):
         result = order_to_dict(order, items)
         # 앞 대기 수를 넣는다
         result["waiting_ahead"] = ahead
+        # 이 영업일의 평균 조리 시간(분)을 구한다
+        average_minutes = average_cook_minutes(cur, day["id"])
+        # 예상 대기 시간(분)을 넣는다
+        result["estimated_minutes"] = estimate_minutes(order, ahead, average_minutes)
         # 영업일 날짜를 넣는다
         result["biz_date"] = day["biz_date"].strftime("%Y-%m-%d")
         # 결과를 돌려준다
@@ -899,13 +1241,24 @@ def admin_day_status():
         # 영업 중이 아니면
         if day is None:
             return jsonify({"ok": True, "is_open": False})
-        # 영업 중이면 날짜와 시작 시각을 돌려준다
+        # 모바일 주문이 막힌 이유와 진행 중 주문 수를 구한다
+        reason, active = mobile_block_reason(cur, day)
+        # 운영자가 직접 일시 중지했는지
+        mobile_paused = day["mobile_paused"] == 1
+        # 모바일 주문을 받을 수 있는지
+        mobile_open = reason is None
+        # 영업 중이면 날짜와 시작 시각, 모바일 주문 상태를 돌려준다
         return jsonify({
             "ok": True,
             "is_open": True,
             "biz_date": day["biz_date"].strftime("%Y-%m-%d"),
             "opened_at": time_text(day["opened_at"]),
             "last_order_no": day["last_order_no"],
+            "mobile_paused": mobile_paused,
+            "mobile_open": mobile_open,
+            "pause_reason": reason,
+            "active_count": active,
+            "max_active_orders": MAX_ACTIVE_ORDERS,
         })
     # 성공하든 실패하든 마지막에 실행한다
     finally:
@@ -937,11 +1290,11 @@ def admin_open_day():
             return jsonify({"ok": True, "message": "이미 영업 중이에요.", "biz_date": day["biz_date"].strftime("%Y-%m-%d")})
         # 오늘 한국 날짜를 구한다
         today = now_kst().date()
-        # 오늘 영업일 줄이 없으면 만들고, 있으면 다시 연다 (주문번호는 이어서 발급)
+        # 오늘 영업일 줄이 없으면 만들고, 있으면 다시 연다 (주문번호는 이어서 발급, 모바일 일시 중지는 풀린 상태로)
         cur.execute(
             "INSERT INTO business_days (truck_id, biz_date, is_open, opened_at, last_order_no) "
             "VALUES (%s, %s, 1, %s, 0) "
-            "ON DUPLICATE KEY UPDATE is_open = 1, closed_at = NULL",
+            "ON DUPLICATE KEY UPDATE is_open = 1, closed_at = NULL, mobile_paused = 0",
             (TRUCK_ID, today, now_kst()),
         )
         # 저장한다
@@ -1011,6 +1364,70 @@ def admin_close_day():
         conn.close()
 
 
+# 모바일 주문 일시 중지 값을 바꾸는 공통 함수 (paused_value: 1이면 중지, 0이면 재개)
+def set_mobile_paused(paused_value, done_message):
+    # 관리자 키를 검사한다
+    denied = check_admin()
+    # 틀리면 실패 응답을 돌려준다
+    if denied is not None:
+        return denied
+    # DB에 접속한다
+    conn = get_conn()
+    # 커서를 만든다
+    cur = conn.cursor()
+    # 오류가 나면 되돌리고, 마지막에 연결을 닫기 위해 try를 쓴다
+    try:
+        # 영업 중인 영업일을 잠그고 찾는다
+        day = find_open_day(cur, True)
+        # 영업 중이 아니면 거부한다
+        if day is None:
+            conn.rollback()
+            return error_response("영업 중이 아니에요.", 409)
+        # 일시 중지 값을 저장한다
+        cur.execute("UPDATE business_days SET mobile_paused = %s WHERE id = %s", (paused_value, day["id"]))
+        # 저장한다
+        conn.commit()
+        # 바뀐 값으로 영업일을 다시 읽는다
+        day = find_open_day(cur, False)
+        # 막힌 이유와 진행 중 주문 수를 다시 구한다
+        reason, active = mobile_block_reason(cur, day)
+        # 결과를 돌려준다
+        return jsonify({
+            "ok": True,
+            "message": done_message,
+            "mobile_paused": paused_value == 1,
+            "mobile_open": reason is None,
+            "pause_reason": reason,
+            "active_count": active,
+        })
+    # 처리 중 오류가 나면
+    except Exception:
+        # 하던 작업을 되돌린다
+        conn.rollback()
+        # 오류를 다시 던진다
+        raise
+    # 성공하든 실패하든 마지막에 실행한다
+    finally:
+        # 커서를 닫는다
+        cur.close()
+        # 연결을 닫는다
+        conn.close()
+
+
+# 모바일 주문 일시 중지 API (현장 주문은 계속 받는다)
+@app.route("/api/admin/day/pause", methods=["POST"])
+def admin_pause_mobile():
+    # 일시 중지(1)로 바꾼다
+    return set_mobile_paused(1, "모바일 주문을 일시 중지했어요. 현장 주문은 계속 받을 수 있어요.")
+
+
+# 모바일 주문 재개 API
+@app.route("/api/admin/day/resume", methods=["POST"])
+def admin_resume_mobile():
+    # 재개(0)로 바꾼다
+    return set_mobile_paused(0, "모바일 주문을 다시 받아요.")
+
+
 # 운영자 주문 목록 API (현장·모바일 주문을 번호 순서대로 한 목록에)
 @app.route("/api/admin/orders", methods=["GET"])
 def admin_list_orders():
@@ -1048,12 +1465,15 @@ def admin_list_orders():
             items = load_items(cur, row["id"])
             # 목록에 넣는다
             orders.append(order_to_dict(row, items))
+        # 이 영업일의 평균 조리 시간(분)을 구한다
+        average_minutes = average_cook_minutes(cur, day["id"])
         # 결과를 돌려준다
         return jsonify({
             "ok": True,
             "biz_date": day["biz_date"].strftime("%Y-%m-%d"),
             "is_open": day["is_open"] == 1,
             "orders": orders,
+            "avg_cook_minutes": average_minutes,
             "server": SERVER_NAME,
         })
     # 성공하든 실패하든 마지막에 실행한다
@@ -1079,9 +1499,21 @@ def admin_create_onsite_order():
         body = {}
     # 결제 수단을 읽는다
     payment_method = body.get("payment_method")
-    # 현장 결제 수단은 카드 또는 계좌이체만 허용한다
-    if payment_method != "CARD" and payment_method != "TRANSFER":
-        return error_response("결제 수단(카드/계좌이체)을 선택해 주세요.", 400)
+    # 현장 결제 수단은 카드, 계좌이체, 현금만 허용한다
+    if payment_method != "CARD" and payment_method != "TRANSFER" and payment_method != "CASH":
+        return error_response("결제 수단(카드/계좌이체/현금)을 선택해 주세요.", 400)
+    # 현금으로 받은 금액 (현금이 아니면 None으로 둔다)
+    cash_received = None
+    # 현금 결제면 받은 금액을 검사한다
+    if payment_method == "CASH":
+        # 받은 금액을 읽는다
+        cash_received = body.get("cash_received")
+        # true/false는 금액으로 보지 않는다
+        if isinstance(cash_received, bool):
+            return error_response("현금 결제는 받은 금액을 숫자로 입력해 주세요.", 400)
+        # 정수가 아니면 거부한다 (없음, 글자, 소수 포함)
+        if not isinstance(cash_received, int):
+            return error_response("현금 결제는 받은 금액을 숫자로 입력해 주세요.", 400)
     # DB에 접속한다
     conn = get_conn()
     # 커서를 만든다
@@ -1100,11 +1532,22 @@ def admin_create_onsite_order():
         if message is not None:
             conn.rollback()
             return error_response(message, code)
+        # 거스름돈 (현금이 아니면 None)
+        cash_change = None
+        # 현금 결제면 받은 금액이 합계 이상인지 확인하고 거스름돈을 계산한다
+        if payment_method == "CASH":
+            # 받은 금액이 합계보다 적으면 거부한다
+            if cash_received < total:
+                conn.rollback()
+                return error_response("받은 금액이 합계(" + format(total, ",") + "원)보다 적어요.", 400)
+            # 거스름돈 = 받은 금액 - 합계
+            cash_change = cash_received - total
         # 새 주문번호를 발급한다
         new_no = next_order_no(cur, day)
-        # 접수 + 결제완료 상태로 주문을 넣는다
+        # 접수 + 결제완료 상태로 주문을 넣는다 (현금이면 받은 금액과 거스름돈도 저장)
         order_id, token = insert_order(
-            cur, day["id"], new_no, "ONSITE", "RECEIVED", payment_method, "PAID", lines, total, now_kst()
+            cur, day["id"], new_no, "ONSITE", "RECEIVED", payment_method, "PAID", lines, total, now_kst(),
+            cash_received, cash_change
         )
         # 저장한다
         conn.commit()
@@ -1176,6 +1619,9 @@ def admin_change_status(order_id):
         # 완료면 완료 시각
         if new_status == "DONE":
             time_column = "done_at"
+        # 수령완료면 수령 시각
+        if new_status == "PICKED_UP":
+            time_column = "picked_at"
         # 상태와 시각을 저장한다 (칸 이름은 위에서 정한 값만 들어간다)
         cur.execute(
             "UPDATE orders SET status = %s, " + time_column + " = %s WHERE id = %s",
@@ -1205,9 +1651,47 @@ def admin_change_status(order_id):
         conn.close()
 
 
-# 운영자가 메뉴 품절 여부를 바꾸는 API
-@app.route("/api/admin/menus/<int:menu_id>", methods=["PATCH"])
-def admin_update_menu(menu_id):
+# 운영자 메뉴 전체 목록 API (삭제해서 숨긴 메뉴도 포함)
+@app.route("/api/admin/menus", methods=["GET"])
+def admin_list_menus():
+    # 관리자 키를 검사한다
+    denied = check_admin()
+    # 틀리면 실패 응답을 돌려준다
+    if denied is not None:
+        return denied
+    # DB에 접속한다
+    conn = get_conn()
+    # 커서를 만든다
+    cur = conn.cursor()
+    # 마지막에 연결을 꼭 닫기 위해 try를 쓴다
+    try:
+        # 이 트럭의 모든 메뉴를 판매 중인 것 먼저, 정렬 순서대로 가져온다
+        cur.execute(
+            "SELECT id, name, price, sold_out, is_active, sort_order FROM menus WHERE truck_id = %s "
+            "ORDER BY is_active DESC, sort_order, id",
+            (TRUCK_ID,),
+        )
+        # 가져온 메뉴 줄들
+        rows = cur.fetchall()
+        # 화면에 보낼 메뉴 목록
+        menus = []
+        # 메뉴를 하나씩 바꾼다
+        for row in rows:
+            # 목록에 넣는다
+            menus.append(menu_to_dict(row))
+        # 메뉴 목록을 돌려준다
+        return jsonify({"ok": True, "menus": menus})
+    # 성공하든 실패하든 마지막에 실행한다
+    finally:
+        # 커서를 닫는다
+        cur.close()
+        # 연결을 닫는다
+        conn.close()
+
+
+# 운영자가 메뉴를 추가하는 API (맨 뒤 순서로 들어간다)
+@app.route("/api/admin/menus", methods=["POST"])
+def admin_add_menu():
     # 관리자 키를 검사한다
     denied = check_admin()
     # 틀리면 실패 응답을 돌려준다
@@ -1218,36 +1702,210 @@ def admin_update_menu(menu_id):
     # 본문이 없으면 빈 사전으로 둔다
     if body is None:
         body = {}
-    # 품절 여부를 읽는다
-    sold_out = body.get("sold_out")
-    # True/False가 아니면 거부한다
-    if sold_out is not True and sold_out is not False:
-        return error_response("sold_out 값은 true 또는 false 여야 해요.", 400)
-    # DB에 저장할 숫자 (품절이면 1)
-    sold_out_value = 0
-    # 품절이면 1로 바꾼다
-    if sold_out is True:
-        sold_out_value = 1
+    # 메뉴 이름을 검사한다
+    name, name_error = check_menu_name(body.get("name"))
+    # 이름이 잘못되었으면 거부한다
+    if name_error is not None:
+        return error_response(name_error, 400)
+    # 가격을 검사한다
+    price, price_error = check_menu_price(body.get("price"))
+    # 가격이 잘못되었으면 거부한다
+    if price_error is not None:
+        return error_response(price_error, 400)
     # DB에 접속한다
     conn = get_conn()
     # 커서를 만든다
     cur = conn.cursor()
     # 오류가 나면 되돌리고, 마지막에 연결을 닫기 위해 try를 쓴다
     try:
+        # 트럭 줄을 잠근다 (두 요청이 동시에 같은 이름을 넣지 못하게)
+        cur.execute("SELECT id FROM trucks WHERE id = %s FOR UPDATE", (TRUCK_ID,))
+        # 잠금 결과를 받는다
+        cur.fetchone()
+        # 같은 이름의 활성 메뉴가 있으면 거부한다
+        if menu_name_taken(cur, name, 0):
+            conn.rollback()
+            return error_response("'" + name + "' 메뉴가 이미 있어요.", 400)
+        # 지금 가장 큰 정렬 순서를 구한다 (메뉴가 없으면 0)
+        cur.execute("SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM menus WHERE truck_id = %s", (TRUCK_ID,))
+        # 맨 뒤 순서 = 가장 큰 순서 + 1
+        next_order = cur.fetchone()["max_order"] + 1
+        # 새 메뉴를 넣는다 (품절 아님, 판매 중)
+        cur.execute(
+            "INSERT INTO menus (truck_id, name, price, sold_out, sort_order, is_active) VALUES (%s, %s, %s, 0, %s, 1)",
+            (TRUCK_ID, name, price, next_order),
+        )
+        # 새 메뉴 번호
+        new_id = cur.lastrowid
+        # 저장한다
+        conn.commit()
+        # 넣은 메뉴를 다시 읽는다
+        cur.execute("SELECT id, name, price, sold_out, is_active, sort_order FROM menus WHERE id = %s", (new_id,))
+        # 다시 읽은 메뉴
+        row = cur.fetchone()
+        # 결과를 돌려준다
+        return jsonify({"ok": True, "message": "'" + name + "' 메뉴를 추가했어요.", "menu": menu_to_dict(row)}), 201
+    # 처리 중 오류가 나면
+    except Exception:
+        # 하던 작업을 되돌린다
+        conn.rollback()
+        # 오류를 다시 던진다
+        raise
+    # 성공하든 실패하든 마지막에 실행한다
+    finally:
+        # 커서를 닫는다
+        cur.close()
+        # 연결을 닫는다
+        conn.close()
+
+
+# 운영자가 메뉴의 품절 여부, 이름, 가격을 바꾸는 API (보낸 값만 바꾼다)
+@app.route("/api/admin/menus/<int:menu_id>", methods=["PATCH"])
+def admin_update_menu(menu_id):
+    # 관리자 키를 검사한다
+    denied = check_admin()
+    # 틀리면 실패 응답을 돌려준다
+    if denied is not None:
+        return denied
+    # 요청 본문(JSON)을 읽는다
+    body = request.get_json(silent=True)
+    # 본문이 사전 모양이 아니면 빈 사전으로 둔다
+    if not isinstance(body, dict):
+        body = {}
+    # 바꿀 값이 하나도 없으면 거부한다
+    if "sold_out" not in body and "name" not in body and "price" not in body:
+        return error_response("바꿀 값(sold_out, name, price)을 하나 이상 보내 주세요.", 400)
+    # DB에 저장할 품절 숫자 (보내지 않았으면 None)
+    sold_out_value = None
+    # 품절 여부를 보냈으면 검사한다
+    if "sold_out" in body:
+        # 품절 여부를 읽는다
+        sold_out = body.get("sold_out")
+        # True/False가 아니면 거부한다
+        if sold_out is not True and sold_out is not False:
+            return error_response("sold_out 값은 true 또는 false 여야 해요.", 400)
+        # 품절이 아니면 0
+        sold_out_value = 0
+        # 품절이면 1로 바꾼다
+        if sold_out is True:
+            sold_out_value = 1
+    # 새 이름 (보내지 않았으면 None)
+    new_name = None
+    # 이름을 보냈으면 검사한다
+    if "name" in body:
+        # 이름을 검사한다
+        new_name, name_error = check_menu_name(body.get("name"))
+        # 이름이 잘못되었으면 거부한다
+        if name_error is not None:
+            return error_response(name_error, 400)
+    # 새 가격 (보내지 않았으면 None)
+    new_price = None
+    # 가격을 보냈으면 검사한다
+    if "price" in body:
+        # 가격을 검사한다
+        new_price, price_error = check_menu_price(body.get("price"))
+        # 가격이 잘못되었으면 거부한다
+        if price_error is not None:
+            return error_response(price_error, 400)
+    # DB에 접속한다
+    conn = get_conn()
+    # 커서를 만든다
+    cur = conn.cursor()
+    # 오류가 나면 되돌리고, 마지막에 연결을 닫기 위해 try를 쓴다
+    try:
+        # 트럭 줄을 잠근다 (두 요청이 동시에 같은 이름으로 바꾸지 못하게)
+        cur.execute("SELECT id FROM trucks WHERE id = %s FOR UPDATE", (TRUCK_ID,))
+        # 잠금 결과를 받는다
+        cur.fetchone()
         # 메뉴가 있는지 확인한다
-        cur.execute("SELECT id, name FROM menus WHERE id = %s AND truck_id = %s", (menu_id, TRUCK_ID))
+        cur.execute("SELECT id, name, is_active FROM menus WHERE id = %s AND truck_id = %s", (menu_id, TRUCK_ID))
         # 찾은 메뉴
         menu = cur.fetchone()
         # 없으면 404
         if menu is None:
             conn.rollback()
             return error_response("메뉴를 찾을 수 없어요.", 404)
-        # 품절 여부를 저장한다
-        cur.execute("UPDATE menus SET sold_out = %s WHERE id = %s", (sold_out_value, menu_id))
+        # 삭제된 메뉴는 바꿀 수 없다
+        if menu["is_active"] == 0:
+            conn.rollback()
+            return error_response("삭제된 메뉴는 바꿀 수 없어요.", 409)
+        # 새 이름이 다른 활성 메뉴와 겹치면 거부한다
+        if new_name is not None and menu_name_taken(cur, new_name, menu_id):
+            conn.rollback()
+            return error_response("'" + new_name + "' 메뉴가 이미 있어요.", 400)
+        # 품절 여부를 보냈으면 저장한다
+        if sold_out_value is not None:
+            cur.execute("UPDATE menus SET sold_out = %s WHERE id = %s", (sold_out_value, menu_id))
+        # 이름을 보냈으면 저장한다
+        if new_name is not None:
+            cur.execute("UPDATE menus SET name = %s WHERE id = %s", (new_name, menu_id))
+        # 가격을 보냈으면 저장한다
+        if new_price is not None:
+            cur.execute("UPDATE menus SET price = %s WHERE id = %s", (new_price, menu_id))
+        # 저장한다
+        conn.commit()
+        # 바뀐 메뉴를 다시 읽는다
+        cur.execute("SELECT id, name, price, sold_out, is_active, sort_order FROM menus WHERE id = %s", (menu_id,))
+        # 다시 읽은 메뉴를 화면용 사전으로 바꾼다
+        updated = menu_to_dict(cur.fetchone())
+        # 결과를 돌려준다 (기존 응답 칸 id, name, sold_out은 그대로 두고 price와 menu를 더한다)
+        return jsonify({
+            "ok": True,
+            "id": menu_id,
+            "name": updated["name"],
+            "sold_out": updated["sold_out"],
+            "price": updated["price"],
+            "menu": updated,
+        })
+    # 처리 중 오류가 나면
+    except Exception:
+        # 하던 작업을 되돌린다
+        conn.rollback()
+        # 오류를 다시 던진다
+        raise
+    # 성공하든 실패하든 마지막에 실행한다
+    finally:
+        # 커서를 닫는다
+        cur.close()
+        # 연결을 닫는다
+        conn.close()
+
+
+# 운영자가 메뉴를 삭제하는 API (실제로 지우지 않고 숨긴다: 지난 주문 내역을 지키기 위해)
+@app.route("/api/admin/menus/<int:menu_id>", methods=["DELETE"])
+def admin_delete_menu(menu_id):
+    # 관리자 키를 검사한다
+    denied = check_admin()
+    # 틀리면 실패 응답을 돌려준다
+    if denied is not None:
+        return denied
+    # DB에 접속한다
+    conn = get_conn()
+    # 커서를 만든다
+    cur = conn.cursor()
+    # 오류가 나면 되돌리고, 마지막에 연결을 닫기 위해 try를 쓴다
+    try:
+        # 메뉴를 잠그고 찾는다
+        cur.execute(
+            "SELECT id, name, is_active FROM menus WHERE id = %s AND truck_id = %s FOR UPDATE",
+            (menu_id, TRUCK_ID),
+        )
+        # 찾은 메뉴
+        menu = cur.fetchone()
+        # 없으면 404
+        if menu is None:
+            conn.rollback()
+            return error_response("메뉴를 찾을 수 없어요.", 404)
+        # 이미 삭제된 메뉴면 알려준다
+        if menu["is_active"] == 0:
+            conn.rollback()
+            return error_response("이미 삭제된 메뉴예요.", 409)
+        # 판매 중 표시를 끈다 (손님 화면과 주문에서 빠진다)
+        cur.execute("UPDATE menus SET is_active = 0 WHERE id = %s", (menu_id,))
         # 저장한다
         conn.commit()
         # 결과를 돌려준다
-        return jsonify({"ok": True, "id": menu_id, "name": menu["name"], "sold_out": sold_out})
+        return jsonify({"ok": True, "id": menu_id, "name": menu["name"], "message": "'" + menu["name"] + "' 메뉴를 삭제했어요."})
     # 처리 중 오류가 나면
     except Exception:
         # 하던 작업을 되돌린다
@@ -1365,14 +2023,36 @@ def admin_history():
         menu_order = []
         # 총 매출 (취소 제외)
         total_sales = 0
+        # 총 판매 수량 (취소 제외)
+        total_qty = 0
+        # 미수령 주문 수 (영업 종료 때까지 받아 가지 않은 완료 주문)
+        unclaimed_count = 0
+        # 영업이 끝났는지 (끝났을 때만 미수령을 판단한다)
+        day_closed = day["is_open"] != 1
         # 주문을 하나씩 처리한다
         for row in rows:
             # 상세 메뉴를 가져온다
             items = load_items(cur, row["id"])
-            # 주문 목록에 넣는다
-            result["orders"].append(order_to_dict(row, items))
+            # 주문을 화면용 사전으로 바꾼다
+            order_dict = order_to_dict(row, items)
             # 상태 한글 이름
             label = STATUS_LABELS.get(row["status"], row["status"])
+            # 미수령 여부 (기본은 아님)
+            unclaimed = False
+            # 영업이 끝났는데 아직 '완료'에 머문 주문은 미수령이다
+            if day_closed and row["status"] == "DONE":
+                # 미수령으로 표시한다
+                unclaimed = True
+                # 최종 상태 이름을 미수령으로 바꾼다
+                label = "미수령"
+                # 미수령 수를 1 늘린다
+                unclaimed_count = unclaimed_count + 1
+            # 최종 상태 이름을 넣는다 (status_label은 원래 값 그대로 둔다)
+            order_dict["final_status_label"] = label
+            # 미수령 여부를 넣는다
+            order_dict["unclaimed"] = unclaimed
+            # 주문 목록에 넣는다
+            result["orders"].append(order_dict)
             # 이 상태가 처음이면 0부터 센다
             if label not in status_count:
                 status_count[label] = 0
@@ -1392,6 +2072,8 @@ def admin_history():
             payment_sum[pay_label] = payment_sum[pay_label] + row["total_price"]
             # 메뉴별로 더한다
             for item in items:
+                # 총 판매 수량에 더한다
+                total_qty = total_qty + item["qty"]
                 # 메뉴 이름
                 name = item["menu_name"]
                 # 이 메뉴가 처음이면 0부터 시작한다
@@ -1412,6 +2094,8 @@ def admin_history():
         result["summary"] = {
             "order_count": len(rows),
             "total_sales": total_sales,
+            "total_qty": total_qty,
+            "unclaimed_count": unclaimed_count,
             "status_count": status_count,
             "payment_sum": payment_sum,
             "menus": menu_list,

@@ -24,9 +24,18 @@
       <!-- 상단 버튼들 -->
       <div class="row">
         <button id="day-btn" class="primary">영업 시작</button>
+        <!-- 모바일 주문 일시 중지/재개 버튼 (영업 중에만 보임) -->
+        <button id="pause-btn" style="display:none">모바일 주문 일시 중지</button>
         <a class="btn" href="/history.html">내역 조회</a>
+        <!-- 손님 쪽 호출 화면을 새 탭으로 연다 -->
+        <a class="btn" href="/board.html" target="_blank">호출 화면 열기</a>
         <button id="qr-btn">손님용 QR</button>
       </div>
+    </div>
+    <!-- 상단 요약 줄: 평균 조리 시간, 진행 중 건수, 모바일 주문 상태 -->
+    <div class="row" style="margin-bottom:12px">
+      <span id="cook-summary" class="muted"></span>
+      <span id="mobile-badge" class="badge" style="display:none"></span>
     </div>
     <!-- 손님용 QR 상자 (처음에는 숨김) -->
     <div class="card" id="qr-box" style="display:none;text-align:center">
@@ -47,7 +56,12 @@
           <div id="active-list"><p class="muted">불러오는 중...</p></div>
         </div>
         <div class="card">
-          <h2>완료·취소된 주문 <span class="muted">(최근 10건)</span></h2>
+          <h2>수령 대기 (완료) <span id="waiting-count" class="muted"></span></h2>
+          <!-- 조리가 끝나 손님이 받아 가길 기다리는 주문 목록 자리 -->
+          <div id="pickup-list"></div>
+        </div>
+        <div class="card">
+          <h2>수령완료·취소된 주문 <span class="muted">(최근 10건)</span></h2>
           <!-- 끝난 주문 목록 자리 -->
           <div id="finished-list"></div>
         </div>
@@ -61,18 +75,46 @@
           <div id="onsite-menus" class="menu-buttons"></div>
           <!-- 담은 메뉴 자리 -->
           <div id="onsite-cart" style="margin-top:12px"></div>
+          <!-- 총 수량과 합계 -->
+          <div id="onsite-sum" class="menu-name" style="margin-top:8px">총 0개 · 합계 0원</div>
           <!-- 결제 수단 선택 -->
           <div class="row" style="margin:12px 0">
             <span class="muted">결제 수단</span>
             <label><input type="radio" name="pay" value="CARD" checked> 카드(POS)</label>
             <label><input type="radio" name="pay" value="TRANSFER"> 계좌이체</label>
+            <label><input type="radio" name="pay" value="CASH"> 현금</label>
+          </div>
+          <!-- 현금 거스름돈 계산기 (현금을 고를 때만 보임) -->
+          <div id="cash-box" class="cash-box" style="display:none">
+            <!-- 받은 금액 입력 줄 -->
+            <div class="row">
+              <span class="muted">받은 금액</span>
+              <input type="number" id="cash-input" min="0" step="1000" placeholder="0" style="flex:1">
+              <span>원</span>
+            </div>
+            <!-- 빠른 입력 버튼 줄 -->
+            <div class="row" style="margin-top:8px">
+              <button type="button" id="cash-1000">+1,000</button>
+              <button type="button" id="cash-5000">+5,000</button>
+              <button type="button" id="cash-10000">+10,000</button>
+              <button type="button" id="cash-exact">딱 맞게</button>
+              <button type="button" id="cash-reset">초기화</button>
+            </div>
+            <!-- 거스름돈 표시 -->
+            <div id="cash-change" class="cash-change">거스름돈 0원</div>
           </div>
           <!-- 접수 버튼 -->
           <button class="primary block" id="onsite-btn" disabled>결제 확인 후 접수</button>
         </div>
         <div class="card">
-          <h2>메뉴 품절 관리</h2>
-          <!-- 품절 관리 목록 자리 -->
+          <h2>메뉴 관리</h2>
+          <!-- 메뉴 추가 줄 -->
+          <div class="row" style="margin-bottom:8px">
+            <input type="text" id="new-menu-name" placeholder="메뉴 이름" style="flex:2;min-width:120px">
+            <input type="number" id="new-menu-price" placeholder="가격" min="1" step="100" style="flex:1;min-width:90px">
+            <button class="primary" id="add-menu-btn">추가</button>
+          </div>
+          <!-- 메뉴 관리 목록 자리 (품절, 수정, 삭제) -->
           <div id="soldout-list"></div>
         </div>
       </div>
@@ -94,6 +136,12 @@
     let isOpen = false;
     // QR을 이미 그렸는지 저장할 변수
     let qrDrawn = false;
+    // 메뉴 관리용 전체 메뉴 목록 (삭제한 메뉴 포함)
+    let adminMenus = [];
+    // 현장 주문 장바구니 합계 금액
+    let onsiteTotal = 0;
+    // 운영자가 모바일 주문을 일시 중지했는지
+    let mobilePaused = false;
 
     // 관리자 키를 붙여서 API를 부르는 함수
     function adminApi(path, method, body) {
@@ -131,8 +179,72 @@
         btn.className = "primary";
         info.textContent = "";
       }
+      // 모바일 주문 상태를 그린다
+      drawMobileState(result.data);
       // 현장 주문 버튼 상태를 다시 계산한다
       drawOnsiteCart();
+    }
+
+    // 모바일 주문 일시 중지 버튼과 상태 배지를 그리는 함수
+    function drawMobileState(data) {
+      // 일시 중지 버튼
+      const pauseBtn = document.getElementById("pause-btn");
+      // 모바일 주문 상태 배지
+      const mobileBadge = document.getElementById("mobile-badge");
+      // 영업 중이 아니면 둘 다 숨긴다
+      if (!data.is_open) {
+        pauseBtn.style.display = "none";
+        mobileBadge.style.display = "none";
+        return;
+      }
+      // 운영자 일시 중지 여부를 저장한다
+      mobilePaused = data.mobile_paused;
+      // 버튼을 보여준다
+      pauseBtn.style.display = "inline-block";
+      // 일시 중지 중이면 재개 버튼
+      if (mobilePaused) {
+        pauseBtn.textContent = "모바일 주문 재개";
+        pauseBtn.className = "ok";
+      } else {
+        // 아니면 일시 중지 버튼
+        pauseBtn.textContent = "모바일 주문 일시 중지";
+        pauseBtn.className = "danger";
+      }
+      // 배지를 보여준다
+      mobileBadge.style.display = "inline-block";
+      // 모바일 주문을 받는 중이면 초록 배지
+      if (data.mobile_open) {
+        mobileBadge.className = "badge open";
+        mobileBadge.textContent = "모바일 주문 받는 중";
+      } else if (data.pause_reason === "수동") {
+        // 운영자가 멈췄으면 빨간 배지
+        mobileBadge.className = "badge closed";
+        mobileBadge.textContent = "모바일 주문 일시 중지 (수동)";
+      } else {
+        // 주문이 많아 자동으로 멈췄으면 빨간 배지
+        mobileBadge.className = "badge closed";
+        mobileBadge.textContent = "모바일 주문 자동 차단 (대기 " + data.active_count + "건 / 최대 " + data.max_active_orders + "건)";
+      }
+    }
+
+    // 모바일 주문 일시 중지/재개 버튼을 눌렀을 때
+    async function togglePause() {
+      // 일시 중지 중이면 재개, 아니면 일시 중지
+      let path = "/api/admin/day/pause";
+      // 일시 중지 중이면 재개 주소로 바꾼다
+      if (mobilePaused) {
+        path = "/api/admin/day/resume";
+      }
+      // 서버에 요청한다
+      const result = await adminApi(path, "POST");
+      // 결과 메시지를 보여준다
+      if (result.ok) {
+        showNotice("notice", "info", result.data.message);
+      } else {
+        showNotice("notice", "error", result.data.message);
+      }
+      // 영업 상태를 다시 불러온다
+      await loadDay();
     }
 
     // 영업 시작/종료 버튼을 눌렀을 때
@@ -185,10 +297,27 @@
       card.appendChild(head);
       // 메뉴 내용
       card.appendChild(makeEl("div", "", itemsText(order.items)));
-      // 금액과 결제 수단
-      card.appendChild(makeEl("div", "muted", won(order.total_price) + " · " + order.payment_label + " (결제완료)"));
+      // 금액과 결제 수단 글자
+      let payText = won(order.total_price) + " · " + order.payment_label + " (결제완료)";
+      // 현금이면 받은 금액과 거스름돈을 붙인다
+      if (order.payment_method === "CASH" && order.cash_received !== null) {
+        payText = payText + " · 받음 " + won(order.cash_received) + " / 거스름 " + won(order.cash_change);
+      }
+      // 금액과 결제 수단을 넣는다
+      card.appendChild(makeEl("div", "muted", payText));
       // 버튼 줄
       const actions = makeEl("div", "order-actions");
+      // 완료 상태면 수령 확인 버튼
+      if (order.status === "DONE") {
+        // 수령 확인 버튼
+        const pickBtn = makeEl("button", "ok", "수령 확인");
+        // 누르면 수령완료로
+        pickBtn.onclick = function () { changeStatus(order, "PICKED_UP"); };
+        // 버튼 줄에 넣는다
+        actions.appendChild(pickBtn);
+        // 버튼 줄을 카드에 넣는다
+        card.appendChild(actions);
+      }
       // 접수 상태면 조리 시작 버튼
       if (order.status === "RECEIVED") {
         // 조리 시작 버튼
@@ -234,13 +363,18 @@
       showServer(result.data.server);
       // 진행 중 목록 자리
       const activeList = document.getElementById("active-list");
+      // 수령 대기 목록 자리
+      const pickupList = document.getElementById("pickup-list");
       // 끝난 목록 자리
       const finishedList = document.getElementById("finished-list");
-      // 둘 다 비운다
+      // 셋 다 비운다
       activeList.innerHTML = "";
+      pickupList.innerHTML = "";
       finishedList.innerHTML = "";
       // 진행 중 개수
       let activeCount = 0;
+      // 수령 대기 개수
+      let pickupCount = 0;
       // 끝난 주문을 모을 배열
       const finished = [];
       // 주문 목록
@@ -253,8 +387,12 @@
         if (order.status === "RECEIVED" || order.status === "COOKING") {
           activeList.appendChild(makeOrderCard(order));
           activeCount = activeCount + 1;
+        } else if (order.status === "DONE") {
+          // 완료(수령 전)면 수령 대기 목록에
+          pickupList.appendChild(makeOrderCard(order));
+          pickupCount = pickupCount + 1;
         } else {
-          // 끝난 주문은 따로 모은다
+          // 수령완료·취소된 주문은 따로 모은다
           finished.push(order);
         }
       }
@@ -262,8 +400,16 @@
       if (activeCount === 0) {
         activeList.appendChild(makeEl("p", "muted", "진행 중인 주문이 없어요."));
       }
+      // 수령 대기 주문이 없으면 안내
+      if (pickupCount === 0) {
+        pickupList.appendChild(makeEl("p", "muted", "받아 갈 주문이 없어요."));
+      }
       // 진행 중 개수를 보여준다
       document.getElementById("active-count").textContent = activeCount + "건";
+      // 수령 대기 개수를 보여준다
+      document.getElementById("waiting-count").textContent = pickupCount + "건";
+      // 상단에 평균 조리 시간과 진행 중 건수를 보여준다
+      document.getElementById("cook-summary").textContent = "평균 조리 " + result.data.avg_cook_minutes + "분 · 진행 중 " + activeCount + "건";
       // 끝난 주문은 최근 것부터 10개만 보여준다
       let shown = 0;
       // 뒤에서부터 확인한다
@@ -316,7 +462,13 @@
       menus = result.data.menus;
       // 현장 주문 메뉴 버튼을 그린다
       drawOnsiteMenus();
-      // 품절 관리 목록을 그린다
+      // 메뉴 관리용 전체 메뉴(삭제 포함)를 불러온다
+      const adminResult = await adminApi("/api/admin/menus", "GET");
+      // 성공하면 저장한다
+      if (adminResult.ok) {
+        adminMenus = adminResult.data.menus;
+      }
+      // 메뉴 관리 목록을 그린다
       drawSoldOutList();
       // 장바구니를 다시 그린다
       drawOnsiteCart();
@@ -382,6 +534,8 @@
       let total = 0;
       // 담긴 종류 수
       let lines = 0;
+      // 담긴 총 수량
+      let totalQty = 0;
       // 메뉴를 하나씩 확인한다
       for (let i = 0; i < menus.length; i++) {
         // 지금 메뉴
@@ -421,17 +575,102 @@
         total = total + menu.price * onsiteCart[menu.id];
         // 종류 수를 센다
         lines = lines + 1;
+        // 총 수량을 더한다
+        totalQty = totalQty + onsiteCart[menu.id];
       }
+      // 합계를 저장한다 (거스름돈 계산에 사용)
+      onsiteTotal = total;
       // 접수 버튼
       const btn = document.getElementById("onsite-btn");
       // 담긴 게 없으면 안내
       if (lines === 0) {
         box.appendChild(makeEl("p", "muted", "메뉴 버튼을 눌러 담으세요."));
       }
+      // 총 수량과 합계를 보여준다
+      document.getElementById("onsite-sum").textContent = "총 " + totalQty + "개 · 합계 " + won(total);
       // 버튼 글자에 합계를 넣는다
       btn.textContent = "결제 확인 후 접수 (" + won(total) + ")";
       // 영업 중이고 담긴 게 있어야 누를 수 있다
-      btn.disabled = !(isOpen && lines > 0);
+      let canSubmit = isOpen && lines > 0;
+      // 현금이면 받은 금액이 합계 이상이어야 누를 수 있다
+      if (selectedPayMethod() === "CASH") {
+        // 받은 금액이 합계보다 적으면 막는다
+        if (cashReceived() < total) {
+          canSubmit = false;
+        }
+      }
+      // 버튼 상태를 정한다
+      btn.disabled = !canSubmit;
+      // 거스름돈 표시를 다시 그린다
+      drawCashChange();
+    }
+
+    // 지금 고른 결제 수단을 돌려주는 함수
+    function selectedPayMethod() {
+      // 체크된 결제 수단 칸의 값을 돌려준다
+      return document.querySelector("input[name=pay]:checked").value;
+    }
+
+    // 받은 금액 입력칸의 숫자를 돌려주는 함수 (비었거나 잘못되면 0)
+    function cashReceived() {
+      // 입력칸 글자를 숫자로 바꾼다
+      const value = Number(document.getElementById("cash-input").value);
+      // 숫자가 아니거나 0보다 작으면 0
+      if (!Number.isFinite(value) || value < 0) {
+        return 0;
+      }
+      // 소수는 버리고 돌려준다
+      return Math.floor(value);
+    }
+
+    // 현금 상자 표시와 거스름돈을 그리는 함수
+    function drawCashChange() {
+      // 현금 상자
+      const cashBox = document.getElementById("cash-box");
+      // 현금이 아니면 숨긴다
+      if (selectedPayMethod() !== "CASH") {
+        cashBox.style.display = "none";
+        return;
+      }
+      // 현금이면 보여준다
+      cashBox.style.display = "block";
+      // 거스름돈 칸
+      const changeEl = document.getElementById("cash-change");
+      // 받은 금액
+      const received = cashReceived();
+      // 받은 금액이 합계보다 적으면 부족한 금액을 보여준다
+      if (received < onsiteTotal) {
+        changeEl.className = "cash-change short";
+        changeEl.textContent = won(onsiteTotal - received) + " 부족해요";
+      } else {
+        // 충분하면 거스름돈을 보여준다
+        changeEl.className = "cash-change";
+        changeEl.textContent = "거스름돈 " + won(received - onsiteTotal);
+      }
+    }
+
+    // 받은 금액에 더하는 함수 (빠른 버튼용)
+    function addCash(amount) {
+      // 지금 금액에 더해서 입력칸에 넣는다
+      document.getElementById("cash-input").value = cashReceived() + amount;
+      // 다시 그린다
+      drawOnsiteCart();
+    }
+
+    // 받은 금액을 합계와 똑같이 맞추는 함수
+    function exactCash() {
+      // 합계를 입력칸에 넣는다
+      document.getElementById("cash-input").value = onsiteTotal;
+      // 다시 그린다
+      drawOnsiteCart();
+    }
+
+    // 받은 금액을 비우는 함수
+    function resetCash() {
+      // 입력칸을 비운다
+      document.getElementById("cash-input").value = "";
+      // 다시 그린다
+      drawOnsiteCart();
     }
 
     // 현장 주문을 접수하는 함수
@@ -444,19 +683,35 @@
         items.push({ menu_id: Number(menuId), qty: onsiteCart[menuId] });
       }
       // 선택한 결제 수단
-      const method = document.querySelector("input[name=pay]:checked").value;
+      const method = selectedPayMethod();
+      // 서버에 보낼 내용
+      const payload = { items: items, payment_method: method };
+      // 현금이면 받은 금액을 같이 보낸다
+      if (method === "CASH") {
+        payload.cash_received = cashReceived();
+      }
       // 버튼을 잠깐 막는다
       document.getElementById("onsite-btn").disabled = true;
       // 서버에 현장 주문을 보낸다
-      const result = await adminApi("/api/admin/orders", "POST", { items: items, payment_method: method });
+      const result = await adminApi("/api/admin/orders", "POST", payload);
       // 성공하면
       if (result.ok) {
+        // 접수한 주문
+        const order = result.data.order;
+        // 알림 글자
+        let message = order.order_no + "번 주문을 접수했어요. 손님께 주문번호를 알려주세요.";
+        // 현금이면 거스름돈을 붙인다
+        if (order.payment_method === "CASH") {
+          message = message + " 거스름돈 " + won(order.cash_change);
+        }
         // 받은 번호를 크게 알려준다
-        showNotice("notice", "info", result.data.order.order_no + "번 주문을 접수했어요. 손님께 주문번호를 알려주세요.");
+        showNotice("notice", "info", message);
         // 장바구니를 비운다
         for (const key in onsiteCart) {
           delete onsiteCart[key];
         }
+        // 받은 금액 입력칸도 비운다
+        document.getElementById("cash-input").value = "";
       } else {
         // 실패하면 이유를 보여준다
         showNotice("notice", "error", result.data.message);
@@ -466,20 +721,35 @@
       await loadOrders();
     }
 
-    // 품절 관리 목록을 그리는 함수
+    // 메뉴 관리 목록을 그리는 함수 (품절, 수정, 삭제 / 삭제한 메뉴는 흐리게)
     function drawSoldOutList() {
       // 목록 자리
       const box = document.getElementById("soldout-list");
       // 비운다
       box.innerHTML = "";
       // 메뉴를 하나씩 그린다
-      for (let i = 0; i < menus.length; i++) {
+      for (let i = 0; i < adminMenus.length; i++) {
         // 지금 메뉴
-        const menu = menus[i];
+        const menu = adminMenus[i];
         // 한 줄
         const row = makeEl("div", "menu-row");
+        // 왼쪽 (이름, 가격) 묶음
+        const left = makeEl("div");
         // 메뉴 이름
-        row.appendChild(makeEl("div", "menu-name", menu.name));
+        left.appendChild(makeEl("div", "menu-name", menu.name));
+        // 가격
+        left.appendChild(makeEl("div", "muted", won(menu.price)));
+        // 줄에 넣는다
+        row.appendChild(left);
+        // 삭제한 메뉴면 흐리게 하고 버튼 없이 배지만
+        if (!menu.is_active) {
+          row.className = "menu-row soldout";
+          row.appendChild(makeEl("span", "badge", "삭제됨"));
+          box.appendChild(row);
+          continue;
+        }
+        // 버튼 묶음
+        const buttons = makeEl("div", "row");
         // 버튼 글자와 모양
         let label = "품절로 바꾸기";
         // 버튼 클래스
@@ -489,15 +759,107 @@
           label = "품절 해제";
           cls = "ok";
         }
-        // 버튼을 만든다
+        // 품절 버튼을 만든다
         const btn = makeEl("button", cls, label);
         // 누르면 품절 여부를 뒤집는다
         btn.onclick = function () { toggleSoldOut(menu); };
+        // 묶음에 넣는다
+        buttons.appendChild(btn);
+        // 수정 버튼
+        const editBtn = makeEl("button", "", "수정");
+        // 누르면 이름·가격을 고친다
+        editBtn.onclick = function () { editMenu(menu); };
+        // 묶음에 넣는다
+        buttons.appendChild(editBtn);
+        // 삭제 버튼
+        const delBtn = makeEl("button", "danger", "삭제");
+        // 누르면 메뉴를 숨긴다
+        delBtn.onclick = function () { deleteMenu(menu); };
+        // 묶음에 넣는다
+        buttons.appendChild(delBtn);
         // 줄에 넣는다
-        row.appendChild(btn);
+        row.appendChild(buttons);
         // 목록에 넣는다
         box.appendChild(row);
       }
+    }
+
+    // 메뉴를 추가하는 함수
+    async function addMenu() {
+      // 이름 입력칸
+      const nameInput = document.getElementById("new-menu-name");
+      // 가격 입력칸
+      const priceInput = document.getElementById("new-menu-price");
+      // 가격 글자
+      const priceText = priceInput.value.trim();
+      // 보낼 가격 (비었으면 null로 보내 서버가 거부하게 한다)
+      let price = null;
+      // 가격을 입력했으면 숫자로 바꾼다
+      if (priceText !== "") {
+        price = Number(priceText);
+      }
+      // 서버에 메뉴 추가를 요청한다
+      const result = await adminApi("/api/admin/menus", "POST", { name: nameInput.value, price: price });
+      // 실패하면 이유를 보여준다
+      if (!result.ok) {
+        showNotice("notice", "error", result.data.message);
+        return;
+      }
+      // 성공을 알린다
+      showNotice("notice", "info", result.data.message);
+      // 입력칸을 비운다
+      nameInput.value = "";
+      priceInput.value = "";
+      // 메뉴를 다시 불러온다
+      await loadMenus();
+    }
+
+    // 메뉴 이름·가격을 고치는 함수
+    async function editMenu(menu) {
+      // 새 이름을 묻는다
+      const newName = window.prompt("메뉴 이름", menu.name);
+      // 취소하면 멈춘다
+      if (newName === null) {
+        return;
+      }
+      // 새 가격을 묻는다
+      const newPriceText = window.prompt("가격 (원)", String(menu.price));
+      // 취소하면 멈춘다
+      if (newPriceText === null) {
+        return;
+      }
+      // 가격 글자를 숫자로 바꾼다
+      const newPrice = Number(newPriceText.trim());
+      // 서버에 수정을 요청한다
+      const result = await adminApi("/api/admin/menus/" + menu.id, "PATCH", { name: newName, price: newPrice });
+      // 실패하면 이유를 보여준다
+      if (!result.ok) {
+        showNotice("notice", "error", result.data.message);
+        return;
+      }
+      // 성공을 알린다
+      showNotice("notice", "info", result.data.name + " · " + won(result.data.price) + "(으)로 바꿨어요.");
+      // 메뉴를 다시 불러온다
+      await loadMenus();
+    }
+
+    // 메뉴를 삭제(숨김)하는 함수
+    async function deleteMenu(menu) {
+      // 정말 삭제할지 묻는다
+      if (!window.confirm(menu.name + " 메뉴를 삭제할까요? 지난 주문 내역에는 이름이 그대로 남아요.")) {
+        return;
+      }
+      // 서버에 삭제를 요청한다
+      const result = await adminApi("/api/admin/menus/" + menu.id, "DELETE");
+      // 실패하면 이유를 보여준다
+      if (!result.ok) {
+        showNotice("notice", "error", result.data.message);
+      } else {
+        // 성공을 알린다
+        showNotice("notice", "info", result.data.message);
+      }
+      // 메뉴를 다시 불러온다
+      await loadMenus();
     }
 
     // 품절 여부를 바꾸는 함수
@@ -553,6 +915,22 @@
       document.getElementById("day-btn").onclick = toggleDay;
       document.getElementById("onsite-btn").onclick = submitOnsite;
       document.getElementById("qr-btn").onclick = toggleQr;
+      document.getElementById("pause-btn").onclick = togglePause;
+      document.getElementById("add-menu-btn").onclick = addMenu;
+      // 현금 빠른 버튼들을 연결한다
+      document.getElementById("cash-1000").onclick = function () { addCash(1000); };
+      document.getElementById("cash-5000").onclick = function () { addCash(5000); };
+      document.getElementById("cash-10000").onclick = function () { addCash(10000); };
+      document.getElementById("cash-exact").onclick = exactCash;
+      document.getElementById("cash-reset").onclick = resetCash;
+      // 받은 금액을 입력할 때마다 거스름돈을 다시 계산한다
+      document.getElementById("cash-input").oninput = drawOnsiteCart;
+      // 결제 수단 선택칸들
+      const payRadios = document.querySelectorAll("input[name=pay]");
+      // 결제 수단을 바꾸면 현금 상자와 버튼 상태를 다시 계산한다
+      for (let i = 0; i < payRadios.length; i++) {
+        payRadios[i].onchange = drawOnsiteCart;
+      }
       // 처음 데이터를 불러온다
       await loadDay();
       await loadMenus();

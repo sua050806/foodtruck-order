@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <!-- 한글이 깨지지 않게 utf-8 사용 -->
+  <meta charset="utf-8">
+  <!-- 태블릿·폰 화면 폭에 맞춘다 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- 탭 제목 -->
+  <title>주문 호출</title>
+  <!-- 공통 스타일 -->
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- 호출 화면 전체 -->
+  <div class="board">
+    <!-- 윗줄: 트럭 이름과 영업 상태 -->
+    <div class="board-top">
+      <h1 id="truck-name">주문 호출</h1>
+      <span id="open-badge" class="badge">확인 중</span>
+    </div>
+    <!-- 새 주문 접수 알림 (모바일 주문: 5초 동안만 보임) -->
+    <div id="flash" class="board-flash" style="display:none"></div>
+    <!-- 현장 주문 전용 QR 알림 (한 건씩 20초 동안 보임) -->
+    <div id="onsite-flash" class="board-flash board-flash-qr" style="display:none">
+      <!-- 왼쪽 글자 묶음 -->
+      <div>
+        <!-- "N번 주문 접수됐어요" -->
+        <div id="onsite-flash-text"></div>
+        <!-- 안내 문구 -->
+        <div class="board-flash-guide">QR을 찍으면 내 주문의 조리 현황을 볼 수 있어요</div>
+      </div>
+      <!-- 그 주문 전용 QR 자리 -->
+      <div id="onsite-qr" class="board-flash-qrbox"></div>
+    </div>
+    <!-- 조리중 / 완료 두 칸 -->
+    <div class="board-cols">
+      <!-- 왼쪽: 조리중 -->
+      <div class="board-col cooking">
+        <h2>조리중</h2>
+        <!-- 조리중 번호 자리 -->
+        <div id="cooking-list" class="board-nums"></div>
+      </div>
+      <!-- 오른쪽: 완료 · 받아가세요 -->
+      <div class="board-col ready">
+        <h2>완료 · 받아가세요</h2>
+        <!-- 완료 번호 자리 -->
+        <div id="ready-list" class="board-nums"></div>
+      </div>
+    </div>
+    <!-- 서버 이름 -->
+    <div id="server-tag" class="server-tag"></div>
+  </div>
+  <!-- 오른쪽 아래 "내 주문 확인" QR -->
+  <div class="board-qr">
+    <div id="qr"></div>
+    <div>내 주문 확인</div>
+  </div>
+
+  <!-- QR 코드를 그리는 라이브러리 -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <!-- 공통 함수 -->
+  <script src="/common.js"></script>
+  <script>
+    // 마지막으로 알림을 띄운 주문번호 (같은 번호를 두 번 띄우지 않게)
+    let lastFlashNo = null;
+    // 처음 불러왔는지 (처음에는 예전 접수 알림을 띄우지 않는다)
+    let firstLoad = true;
+    // 알림을 숨기는 타이머
+    let flashTimer = null;
+    // 이미 대기열에 넣은 현장 주문 번호 (번호 -> true)
+    const seenOnsite = {};
+    // 아직 QR을 보여주지 않은 현장 주문 번호 대기열 (오래된 순)
+    const onsiteQueue = [];
+    // 지금 QR을 보여주는 중인지
+    let onsiteShowing = false;
+
+    // 대기열에서 다음 현장 주문 QR을 꺼내 20초 동안 보여주는 함수
+    function showNextOnsite() {
+      // QR 알림 상자
+      const box = document.getElementById("onsite-flash");
+      // 대기열이 비었으면 숨기고 멈춘다
+      if (onsiteQueue.length === 0) {
+        box.style.display = "none";
+        onsiteShowing = false;
+        return;
+      }
+      // 보여주는 중으로 표시한다
+      onsiteShowing = true;
+      // 대기열 맨 앞 번호를 꺼낸다
+      const orderNo = onsiteQueue.shift();
+      // 안내 글자를 넣는다
+      document.getElementById("onsite-flash-text").textContent = orderNo + "번 주문 접수됐어요";
+      // QR 자리
+      const qrBox = document.getElementById("onsite-qr");
+      // 이전 QR을 지운다
+      qrBox.innerHTML = "";
+      // 라이브러리가 있으면 그 주문 전용 QR을 그린다
+      if (window.QRCode) {
+        // QR 크기 (화면 높이의 30%, 최소 160px)
+        let size = Math.floor(window.innerHeight * 0.3);
+        // 너무 작으면 160px
+        if (size < 160) {
+          size = 160;
+        }
+        // 그 주문의 상태 화면 주소로 QR을 그린다
+        new QRCode(qrBox, { text: location.origin + "/status.html?no=" + orderNo, width: size, height: size });
+      }
+      // 상자를 보여준다
+      box.style.display = "flex";
+      // 20초 뒤에 다음 번호로 넘어간다
+      setTimeout(showNextOnsite, 20000);
+    }
+
+    // 새 현장 주문 번호를 대기열에 넣는 함수
+    function queueOnsite(numbers, firstTime) {
+      // 번호를 하나씩 확인한다
+      for (let i = 0; i < numbers.length; i++) {
+        // 지금 번호
+        const no = numbers[i];
+        // 이미 넣은 번호면 건너뛴다
+        if (seenOnsite[no]) {
+          continue;
+        }
+        // 넣었다고 표시한다
+        seenOnsite[no] = true;
+        // 처음 열었을 때 이미 있던 번호는 보여주지 않는다
+        if (firstTime) {
+          continue;
+        }
+        // 대기열 뒤에 넣는다
+        onsiteQueue.push(no);
+      }
+      // 보여주는 중이 아니고 대기열에 번호가 있으면 바로 시작한다
+      if (!onsiteShowing && onsiteQueue.length > 0) {
+        showNextOnsite();
+      }
+    }
+
+    // 번호 목록을 칸에 그리는 함수
+    function drawNumbers(boxId, numbers, emptyText) {
+      // 번호 자리
+      const box = document.getElementById(boxId);
+      // 비운다
+      box.innerHTML = "";
+      // 번호가 없으면 안내 문구
+      if (numbers.length === 0) {
+        box.appendChild(makeEl("div", "board-empty", emptyText));
+        return;
+      }
+      // 번호를 하나씩 넣는다
+      for (let i = 0; i < numbers.length; i++) {
+        box.appendChild(makeEl("span", "", String(numbers[i])));
+      }
+    }
+
+    // 새 주문 접수 알림을 5초 동안 띄우는 함수
+    function showFlash(orderNo) {
+      // 알림 상자
+      const flash = document.getElementById("flash");
+      // 글자를 넣는다
+      flash.textContent = orderNo + "번 주문 접수됐어요";
+      // 보여준다
+      flash.style.display = "block";
+      // 이전 타이머가 있으면 멈춘다
+      if (flashTimer) {
+        clearTimeout(flashTimer);
+      }
+      // 5초 뒤에 숨긴다
+      flashTimer = setTimeout(function () {
+        flash.style.display = "none";
+        flashTimer = null;
+      }, 5000);
+    }
+
+    // 호출 정보를 불러와 그리는 함수
+    async function loadBoard() {
+      // 서버에 호출 정보를 묻는다
+      const result = await callApi("/api/board", "GET");
+      // 실패하면 멈춘다
+      if (!result.ok) {
+        return;
+      }
+      // 호출 정보
+      const data = result.data;
+      // 영업 상태 배지
+      const badge = document.getElementById("open-badge");
+      // 영업 중이면 초록 배지
+      if (data.is_open) {
+        badge.className = "badge open";
+        badge.textContent = "영업 중";
+      } else {
+        // 아니면 빨간 배지
+        badge.className = "badge closed";
+        badge.textContent = "영업 종료";
+      }
+      // 조리중 번호를 그린다
+      drawNumbers("cooking-list", data.cooking, "조리 중인 주문이 없어요");
+      // 완료 번호를 그린다
+      drawNumbers("ready-list", data.ready, "받아 갈 주문이 없어요");
+      // 새 현장 주문 번호는 QR 대기열에 넣는다
+      queueOnsite(data.new_onsite_nos, firstLoad);
+      // 가장 최근 접수 번호가 현장 주문인지 (현장 주문은 QR 알림으로 따로 보여준다)
+      const newestIsOnsite = data.new_onsite_nos.indexOf(data.new_order_no) >= 0;
+      // 새로 접수된 모바일 번호가 있고, 처음 불러온 게 아니고, 아직 안 띄운 번호면 알림을 띄운다
+      if (data.new_order_no !== null && !firstLoad && data.new_order_no !== lastFlashNo && !newestIsOnsite) {
+        showFlash(data.new_order_no);
+      }
+      // 마지막 번호를 기억한다
+      lastFlashNo = data.new_order_no;
+      // 이제 처음이 아니다
+      firstLoad = false;
+      // 처리 서버 이름을 보여준다
+      showServer(data.server);
+    }
+
+    // 트럭 이름을 불러오는 함수
+    async function loadTruckName() {
+      // 서버에 가게 정보를 묻는다
+      const result = await callApi("/api/store", "GET");
+      // 성공하면 트럭 이름을 넣는다
+      if (result.ok) {
+        document.getElementById("truck-name").textContent = result.data.truck_name + " 주문 호출";
+      }
+    }
+
+    // "내 주문 확인" QR을 그리는 함수
+    function drawQr() {
+      // 라이브러리를 못 불러왔으면 멈춘다
+      if (!window.QRCode) {
+        return;
+      }
+      // QR 크기 (화면 폭의 12%, 최소 120px)
+      let size = Math.floor(window.innerWidth * 0.12);
+      // 너무 작으면 120px
+      if (size < 120) {
+        size = 120;
+      }
+      // 손님 상태 화면 주소로 QR을 그린다
+      new QRCode(document.getElementById("qr"), { text: location.origin + "/status.html", width: size, height: size });
+    }
+
+    // 트럭 이름을 불러온다
+    loadTruckName();
+    // QR을 그린다
+    drawQr();
+    // 처음 호출 정보를 불러온다
+    loadBoard();
+    // 3초마다 새로 불러온다
+    setInterval(loadBoard, 3000);
+  </script>
+</body>
+</html>

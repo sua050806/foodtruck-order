@@ -47,6 +47,7 @@ DB_PASSWORD=$DB_PASSWORD
 DB_NAME=foodtruck
 ADMIN_KEY=$ADMIN_KEY
 TRUCK_NAME=달려라 푸드트럭
+MAX_ACTIVE_ORDERS=15
 EOF
 
 # 폴더 주인을 ubuntu 사용자로 바꾼다

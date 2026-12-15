@@ -20,6 +20,8 @@
     </div>
     <!-- 내 주문 확인 링크 -->
     <p class="muted">주문 후에는 <a href="/status.html">내 주문 확인</a>에서 조리 상태를 볼 수 있어요.</p>
+    <!-- 모바일 주문 일시 중지 안내 배너 (막혔을 때만 보임) -->
+    <div id="pause-banner" class="notice warn" style="display:none"></div>
     <!-- 알림 상자 -->
     <div id="notice" class="notice" style="display:none"></div>
     <!-- 메뉴 카드 -->
@@ -35,8 +37,8 @@
   <!-- 아래 고정 주문 바 -->
   <div class="bottom-bar">
     <div class="inner">
-      <!-- 합계 금액 -->
-      <div class="sum" id="cart-sum">0원</div>
+      <!-- 총 수량과 합계 금액 -->
+      <div class="sum" id="cart-sum">총 0개 · 합계 0원</div>
       <!-- 주문 버튼 -->
       <button class="primary" id="order-btn" disabled>주문하기</button>
     </div>
@@ -51,6 +53,8 @@
     const cart = {};
     // 영업 중인지 저장할 변수
     let storeOpen = false;
+    // 모바일 주문을 받을 수 있는지 저장할 변수
+    let mobileOpen = false;
 
     // 가게 상태를 불러와 화면에 보여주는 함수
     async function loadStore() {
@@ -75,6 +79,25 @@
         // 빨간 배지
         badge.className = "badge closed";
         badge.textContent = "영업 종료";
+      }
+      // 모바일 주문 가능 여부를 저장한다
+      mobileOpen = result.data.mobile_open;
+      // 일시 중지 안내 배너
+      const banner = document.getElementById("pause-banner");
+      // 영업 중인데 모바일 주문이 막혔으면 배너를 보여준다
+      if (storeOpen && !mobileOpen) {
+        // 운영자가 직접 멈춘 경우
+        if (result.data.pause_reason === "수동") {
+          banner.textContent = "지금은 모바일 주문을 잠시 받지 않아요. 트럭에서 직접 주문해 주세요.";
+        } else {
+          // 주문이 많아 자동으로 멈춘 경우
+          banner.textContent = "주문이 많아 잠시 모바일 주문을 받지 않아요 (대기 " + result.data.active_count + "건). 조금 뒤에 다시 시도해 주세요.";
+        }
+        // 배너를 보여준다
+        banner.style.display = "block";
+      } else {
+        // 막히지 않았으면 배너를 숨긴다
+        banner.style.display = "none";
       }
       // 처리 서버 이름을 보여준다
       showServer(result.data.server);
@@ -219,12 +242,12 @@
           count = count + cart[menus[i].id];
         }
       }
-      // 합계를 보여준다
-      document.getElementById("cart-sum").textContent = won(total) + " (" + count + "개)";
+      // 총 수량과 합계를 보여준다
+      document.getElementById("cart-sum").textContent = "총 " + count + "개 · 합계 " + won(total);
       // 주문 버튼
       const btn = document.getElementById("order-btn");
-      // 영업 중이고 담긴 게 있어야 누를 수 있다
-      btn.disabled = !(storeOpen && count > 0);
+      // 영업 중이고, 모바일 주문이 열려 있고, 담긴 게 있어야 누를 수 있다
+      btn.disabled = !(storeOpen && mobileOpen && count > 0);
     }
 
     // 주문하기 버튼을 눌렀을 때 실행되는 함수

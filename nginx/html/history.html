@@ -39,6 +39,8 @@
       <div class="stats" style="margin-bottom:12px">
         <div class="stat"><span class="muted">받은 주문</span><b id="s-count">0</b></div>
         <div class="stat"><span class="muted">매출 (취소 제외)</span><b id="s-sales">0원</b></div>
+        <div class="stat"><span class="muted">총 판매 수량 (취소 제외)</span><b id="s-qty">0개</b></div>
+        <div class="stat"><span class="muted">미수령 (영업 종료 때까지)</span><b id="s-unclaimed">0건</b></div>
         <div class="stat"><span class="muted">최종 상태</span><b id="s-status" style="font-size:15px"></b></div>
       </div>
       <!-- 메뉴별·결제수단별 합계 -->
@@ -57,7 +59,7 @@
         <h2>주문 목록 (최종 상태)</h2>
         <div style="overflow-x:auto">
           <table>
-            <thead><tr><th>번호</th><th>경로</th><th>메뉴</th><th>금액</th><th>결제</th><th>최종 상태</th><th>접수</th><th>조리 시작</th><th>완료/취소</th></tr></thead>
+            <thead><tr><th>번호</th><th>경로</th><th>메뉴</th><th>금액</th><th>결제</th><th>최종 상태</th><th>접수</th><th>조리 시작</th><th>완료/취소</th><th>수령</th></tr></thead>
             <tbody id="order-rows"></tbody>
           </table>
         </div>
@@ -167,6 +169,10 @@
       document.getElementById("s-count").textContent = data.summary.order_count + "건";
       // 매출
       document.getElementById("s-sales").textContent = won(data.summary.total_sales);
+      // 총 판매 수량
+      document.getElementById("s-qty").textContent = data.summary.total_qty + "개";
+      // 미수령 건수
+      document.getElementById("s-unclaimed").textContent = data.summary.unclaimed_count + "건";
       // 상태별 개수 글자
       const statusParts = [];
       // 상태를 하나씩 붙인다
@@ -212,21 +218,34 @@
         if (order.status === "CANCELED") {
           endTime = shortTime(order.canceled_at);
         }
+        // 결제 칸 글자
+        let payText = order.payment_label;
+        // 현금이면 받은 금액과 거스름돈을 붙인다
+        if (order.payment_method === "CASH" && order.cash_received !== null) {
+          payText = payText + " (받음 " + won(order.cash_received) + " / 거스름 " + won(order.cash_change) + ")";
+        }
         // 한 줄 넣는다
         const tr = addRow(orderRows, [
           order.order_no + "번",
           order.channel_label,
           itemsText(order.items),
           won(order.total_price),
-          order.payment_label,
-          order.status_label,
+          payText,
+          order.final_status_label,
           shortTime(order.paid_at),
           shortTime(order.cooking_at),
           endTime,
+          shortTime(order.picked_at),
         ]);
+        // 배지 색 (미수령이면 따로)
+        let badgeClass = "badge s-" + order.status;
+        // 미수령이면 미수령 색
+        if (order.unclaimed) {
+          badgeClass = "badge s-UNCLAIMED";
+        }
         // 상태 칸(6번째)을 배지 모양으로 바꾼다
         tr.children[5].innerHTML = "";
-        tr.children[5].appendChild(makeEl("span", "badge s-" + order.status, order.status_label));
+        tr.children[5].appendChild(makeEl("span", badgeClass, order.final_status_label));
       }
     }
 

@@ -82,6 +82,12 @@ body {
 /* 취소 상태 배지 */
 .badge.s-CANCELED, .badge.s-PAYMENT_CANCELED { background: #fdecec; color: var(--danger); }
 
+/* 수령완료 상태 배지 */
+.badge.s-PICKED_UP { background: #eef0f3; color: #374151; }
+
+/* 미수령 배지 (내역 조회) */
+.badge.s-UNCLAIMED { background: #fff4db; color: #8a5300; }
+
 /* 기본 버튼 */
 button, .btn {
   font: inherit; font-weight: 600; border: 1px solid var(--line); background: #fff; color: var(--text);
@@ -218,3 +224,99 @@ th { color: var(--muted); font-weight: 600; }
 
 /* 맨 아래 서버 이름 */
 .server-tag { text-align: center; color: #b0b5bd; font-size: 12px; margin-top: 16px; }
+
+/* 수령 대기(완료) 주문 카드 */
+.order-card.DONE { border-color: #9fd8ac; background: #f4fbf5; }
+
+/* 현금 거스름돈 계산기 상자 */
+.cash-box { border: 1px dashed var(--line); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+
+/* 거스름돈 표시 */
+.cash-change { margin-top: 10px; font-size: 22px; font-weight: 800; color: var(--ok); }
+
+/* 받은 금액이 부족할 때 */
+.cash-change.short { color: var(--danger); }
+
+/* 완료 순간 알림 (크게) */
+.ready-alert { font-size: 18px; font-weight: 800; text-align: center; }
+
+/* 상태 화면의 전체 조리 현황 번호 줄 */
+.mini-nums { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* 번호 하나 */
+.mini-nums span { min-width: 40px; text-align: center; padding: 4px 8px; border-radius: 8px; background: #eef0f3; font-weight: 700; }
+
+/* 내 번호 강조 */
+.mini-nums span.mine { background: var(--accent); color: #fff; }
+
+/* 비었을 때 안내는 바탕 없이 */
+.mini-nums span.muted { background: none; font-weight: 400; }
+
+/* 손님 상태 화면의 예상 완료 시간 */
+.eta { text-align: center; font-size: 18px; font-weight: 700; color: var(--accent); margin: 0 0 12px; }
+
+/* ===== 손님 호출 화면 (board.html) ===== */
+
+/* 호출 화면 전체 (가로 화면 기준) */
+.board { min-height: 100vh; display: flex; flex-direction: column; padding: 2vw; gap: 1.5vw; }
+
+/* 호출 화면 윗줄 */
+.board-top { display: flex; justify-content: space-between; align-items: center; }
+
+/* 호출 화면 트럭 이름 */
+.board-top h1 { font-size: 3vw; margin: 0; }
+
+/* 새 주문 접수 알림 (크게) */
+.board-flash { background: var(--accent); color: #fff; text-align: center; font-size: 4.5vw; font-weight: 800; border-radius: 1.5vw; padding: 1.2vw; }
+
+/* 현장 주문 전용 QR 알림 (글자 + 큰 QR 가로 배치) */
+.board-flash-qr { display: flex; align-items: center; justify-content: center; gap: 3vw; text-align: left; }
+
+/* QR 알림 안내 문구 */
+.board-flash-guide { font-size: 2.2vw; font-weight: 600; margin-top: 1vw; }
+
+/* QR 알림의 QR 흰 바탕 */
+.board-flash-qrbox { background: #fff; padding: 1vw; border-radius: 1vw; }
+
+/* 조리중·완료 두 칸 */
+.board-cols { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 1.5vw; }
+
+/* 한 칸 */
+.board-col { background: #fff; border: 1px solid var(--line); border-radius: 1.5vw; padding: 1.5vw; }
+
+/* 칸 제목 */
+.board-col h2 { font-size: 3vw; margin: 0 0 1vw; }
+
+/* 조리중 칸 제목 색 */
+.board-col.cooking h2 { color: #b86e00; }
+
+/* 완료 칸 제목 색 */
+.board-col.ready h2 { color: var(--ok); }
+
+/* 번호 목록 */
+.board-nums { display: flex; flex-wrap: wrap; gap: 1vw; }
+
+/* 번호 하나 */
+.board-nums span { font-size: 6vw; font-weight: 800; min-width: 9vw; text-align: center; line-height: 1.1; }
+
+/* 조리중 번호 색 */
+.board-col.cooking .board-nums span { color: #b86e00; }
+
+/* 완료 번호 색 */
+.board-col.ready .board-nums span { color: var(--ok); }
+
+/* 비었을 때 안내 */
+.board-empty { font-size: 2vw; color: var(--muted); }
+
+/* 오른쪽 아래 QR 상자 */
+.board-qr { position: fixed; right: 2vw; bottom: 2vw; background: #fff; border: 1px solid var(--line); border-radius: 1vw; padding: 1vw; text-align: center; font-size: 1.4vw; font-weight: 700; }
+
+/* 세로 화면(폰)에서는 한 칸씩 위아래로 */
+@media (orientation: portrait) {
+  .board-cols { grid-template-columns: 1fr; }
+  .board-top h1, .board-col h2 { font-size: 6vw; }
+  .board-flash { font-size: 7vw; }
+  .board-nums span { font-size: 12vw; min-width: 18vw; }
+  .board-empty { font-size: 4vw; }
+  .board-qr { font-size: 3vw; }
+}

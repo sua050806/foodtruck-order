@@ -15,6 +15,8 @@
   <div class="wrap">
     <!-- 제목 -->
     <div class="top"><h1>내 주문 확인</h1><a href="/" class="muted">메뉴로</a></div>
+    <!-- 완료로 바뀌는 순간 띄우는 알림 (처음에는 숨김) -->
+    <div id="ready-alert" class="notice info ready-alert" style="display:none"></div>
     <!-- 번호 입력 카드 -->
     <div class="card">
       <p class="muted" style="margin-top:0">현장에서 주문했다면 받은 주문번호를 입력하세요.</p>
@@ -41,15 +43,28 @@
         <div id="step-RECEIVED">접수</div>
         <div id="step-COOKING">조리중</div>
         <div id="step-DONE">완료</div>
+        <div id="step-PICKED_UP">수령완료</div>
       </div>
       <!-- 상태 안내 문구 -->
       <div class="notice info" id="r-message"></div>
+      <!-- 예상 완료 시간 -->
+      <p class="eta" id="r-eta" style="display:none"></p>
       <!-- 주문 메뉴 -->
       <p id="r-items" style="margin:0 0 4px"></p>
       <!-- 금액과 결제 수단 -->
       <p class="muted" id="r-meta" style="margin:0"></p>
       <!-- 자동 새로고침 안내 -->
       <p class="muted" style="font-size:12px;margin:10px 0 0">3초마다 자동으로 새로고침돼요.</p>
+    </div>
+    <!-- 전체 조리 현황 카드 (처음에는 숨김) -->
+    <div class="card" id="board-card" style="display:none">
+      <h2>전체 조리 현황</h2>
+      <!-- 조리중 번호 줄 -->
+      <p class="muted" style="margin:0 0 4px">조리중</p>
+      <div id="b-cooking" class="mini-nums"></div>
+      <!-- 받아가세요 번호 줄 -->
+      <p class="muted" style="margin:10px 0 4px">받아가세요</p>
+      <div id="b-ready" class="mini-nums"></div>
     </div>
     <!-- 서버 이름 -->
     <div id="server-tag" class="server-tag"></div>
@@ -63,7 +78,65 @@
     // 자동 새로고침 타이머
     let timer = null;
     // 진행 단계 순서
-    const STEP_ORDER = ["RECEIVED", "COOKING", "DONE"];
+    const STEP_ORDER = ["RECEIVED", "COOKING", "DONE", "PICKED_UP"];
+    // 바로 전에 본 내 주문 상태 (완료로 바뀌는 순간을 알아채기 위해)
+    let lastStatus = null;
+
+    // 번호 목록을 작은 번호 칸으로 그리는 함수 (내 번호는 강조)
+    function drawMiniNumbers(boxId, numbers) {
+      // 번호 자리
+      const box = document.getElementById(boxId);
+      // 비운다
+      box.innerHTML = "";
+      // 번호가 없으면 안내
+      if (numbers.length === 0) {
+        box.appendChild(makeEl("span", "muted", "없음"));
+        return;
+      }
+      // 번호를 하나씩 넣는다
+      for (let i = 0; i < numbers.length; i++) {
+        // 번호 칸
+        const chip = makeEl("span", "", String(numbers[i]));
+        // 내 번호면 강조한다
+        if (numbers[i] === currentNo) {
+          chip.className = "mine";
+        }
+        // 자리에 넣는다
+        box.appendChild(chip);
+      }
+    }
+
+    // 전체 조리 현황을 불러오는 함수
+    async function loadBoard() {
+      // 서버에 호출 화면 정보를 묻는다
+      const result = await callApi("/api/board", "GET");
+      // 실패하면 멈춘다
+      if (!result.ok) {
+        return;
+      }
+      // 카드를 보여준다
+      document.getElementById("board-card").style.display = "block";
+      // 조리중 번호를 그린다
+      drawMiniNumbers("b-cooking", result.data.cooking);
+      // 받아가세요 번호를 그린다
+      drawMiniNumbers("b-ready", result.data.ready);
+    }
+
+    // 완료로 바뀌었을 때 알림과 진동을 주는 함수
+    function notifyReady(orderNo) {
+      // 알림 상자
+      const alertBox = document.getElementById("ready-alert");
+      // 글자를 넣는다
+      alertBox.textContent = orderNo + "번 음식이 준비됐어요! 트럭에서 받아가세요.";
+      // 보여준다
+      alertBox.style.display = "block";
+      // 화면 맨 위로 올린다
+      window.scrollTo(0, 0);
+      // 진동을 지원하면 진동을 준다
+      if (navigator.vibrate) {
+        navigator.vibrate([300, 150, 300]);
+      }
+    }
 
     // 주문 상태를 불러오는 함수
     async function loadStatus() {
@@ -89,6 +162,14 @@
       const order = result.data.order;
       // 결과 카드를 보여준다
       card.style.display = "block";
+      // 전에 본 상태가 있고, 완료가 아니었다가 지금 완료가 되었으면 알림과 진동
+      if (lastStatus !== null && lastStatus !== "DONE" && order.status === "DONE") {
+        notifyReady(order.order_no);
+      }
+      // 지금 상태를 기억한다
+      lastStatus = order.status;
+      // 전체 조리 현황도 새로 불러온다
+      loadBoard();
       // 주문번호를 넣는다
       document.getElementById("r-no").textContent = order.order_no;
       // 경로 배지
@@ -113,10 +194,10 @@
         if (nowIndex >= 0 && i < nowIndex) {
           box.className = "done";
         }
-        // 지금 단계는 주황 (완료면 초록)
+        // 지금 단계는 주황 (수령완료면 초록)
         if (i === nowIndex) {
           box.className = "now";
-          if (order.status === "DONE") {
+          if (order.status === "PICKED_UP") {
             box.className = "done";
           }
         }
@@ -133,6 +214,9 @@
       } else if (order.status === "DONE") {
         message.className = "notice info";
         message.textContent = "음식이 준비됐어요! 트럭에서 " + order.order_no + "번으로 받아가세요.";
+      } else if (order.status === "PICKED_UP") {
+        message.className = "notice info";
+        message.textContent = "음식을 받아 가셨어요. 맛있게 드세요!";
       } else {
         message.className = "notice error";
         message.textContent = "취소된 주문이에요. 트럭에 문의해 주세요.";
@@ -141,8 +225,18 @@
       document.getElementById("r-items").textContent = itemsText(order.items);
       // 금액과 결제 수단을 보여준다
       document.getElementById("r-meta").textContent = won(order.total_price) + " · " + order.payment_label + " · 접수 " + shortTime(order.paid_at);
-      // 완료나 취소면 자동 새로고침을 멈춘다
-      if (order.status === "DONE" || order.status === "CANCELED") {
+      // 예상 완료 시간 칸
+      const eta = document.getElementById("r-eta");
+      // 접수·조리중이면 예상 시간을 보여준다
+      if (order.status === "RECEIVED" || order.status === "COOKING") {
+        eta.textContent = "약 " + order.estimated_minutes + "분 후 완료 예정";
+        eta.style.display = "block";
+      } else {
+        // 완료 이후면 숨긴다
+        eta.style.display = "none";
+      }
+      // 수령완료나 취소면 자동 새로고침을 멈춘다 (완료는 수령 확인을 기다리며 계속 새로고침)
+      if (order.status === "PICKED_UP" || order.status === "CANCELED") {
         clearInterval(timer);
         timer = null;
       }
@@ -152,6 +246,10 @@
     function startWatch(no) {
       // 번호를 저장한다
       currentNo = no;
+      // 다른 번호로 바꿔 보면 이전 상태 기억을 지운다
+      lastStatus = null;
+      // 완료 알림도 숨긴다
+      document.getElementById("ready-alert").style.display = "none";
       // 입력칸에도 넣는다
       document.getElementById("no-input").value = no;
       // 이전 타이머가 있으면 멈춘다
@@ -185,6 +283,9 @@
     const saved = localStorage.getItem("myOrderNo");
     // 주소창에 번호가 있으면 그 번호로
     if (fromUrl) {
+      // 현장 주문 QR로 들어와도 다음에 바로 보이게 브라우저에 저장한다
+      localStorage.setItem("myOrderNo", String(Number(fromUrl)));
+      // 그 번호로 조회를 시작한다
       startWatch(Number(fromUrl));
     } else if (saved) {
       // 저장된 번호가 있으면 그 번호로

@@ -7,7 +7,7 @@
 
 # ===== 직접 채울 값 =====
 # GitHub 저장소 주소 (Public 저장소)
-REPO_URL="https://github.com/내계정/foodtruck-order.git"
+REPO_URL="https://github.com/sua050806/foodtruck-order.git"
 # RDS 엔드포인트
 DB_HOST="foodtruck-db.xxxxxxxx.ap-northeast-2.rds.amazonaws.com"
 # RDS 마스터 비밀번호
